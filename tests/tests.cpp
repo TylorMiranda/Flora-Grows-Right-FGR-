@@ -81,9 +81,9 @@ int main(){
 		t.move={0,0,-300}; CHECK(sb.Trim(t,flat).state==Result::State::Removed); }
 	{ // plants packed together on a slope with a rock: nothing may cross anything
 		Obstacles o; auto b=Box({-40,-30,-20},{30,40,40}); o.Add(b.v,b.t,true); for(int cx=-1;cx<=0;++cx)for(int cy=-1;cy<=0;++cy){std::vector<float> h;for(int j=0;j<33;++j)for(int i=0;i<33;++i)h.push_back(std::max(0.f,cy*4096+j*128.f)*0.5f);o.AddLand(cx,cy,h);} o.Build();
-		PlantModel tb(Tuft(),blades,hb), sb(Shrub(),leaf,wb); Field f(o); g.seed(3); struct One{std::vector<std::array<Vec3,3>> before,after;}; std::vector<One> all;
-		for(int i=0;i<34;++i){ const auto& p=i<8?sb:tb; Mesh m=i<8?Shrub():Tuft(); m.shape.assign(m.triangles.size(),0); Transform t; t.move={U(g)*130,U(g)*130,0}; float h; Vec3 n; o.Ground(t.move.x,t.move.y,h,n); t.move.z=h; auto r=f.Place(p,t);
-			all.push_back({p.Visible(m,t),r.state==Result::State::Removed?std::vector<std::array<Vec3,3>>{}:p.Visible(r.state==Result::State::Untouched?m:r.mesh,t)}); }
+		PlantModel tb(Tuft(),blades,hb), sb(Shrub(),leaf,wb); Field f(o); g.seed(3); struct One{std::vector<std::array<Vec3,3>> before,after;}; std::vector<One> all; std::vector<std::pair<Mesh,Transform>> placed;
+		for(int i=0;i<34;++i){ const auto& p=i<8?sb:tb; Mesh m=i<8?Shrub():Tuft(); m.shape.assign(m.triangles.size(),0); Transform t; t.move={U(g)*130,U(g)*130,0}; float h; Vec3 n; o.Ground(t.move.x,t.move.y,h,n); t.move.z=h; f.Place(p,t); all.push_back({p.Visible(m,t),{}}); placed.push_back({m,t}); }
+		{ auto done=f.Finish(); for(size_t i=0;i<done.size();++i){ auto& r=done[i]; const auto& p=i<8?sb:tb; if(r.state!=Result::State::Removed)all[i].after=p.Visible(r.state==Result::State::Untouched?placed[i].first:r.mesh,placed[i].second); } CHECK(f.shared>0); }
 		auto count=[&](bool after){ int n=0; for(size_t i=0;i<all.size();++i){ Obstacles rest(o,after?all[i].after:all[i].before); for(size_t j=0;j<i;++j) for(auto& q:after?all[j].after:all[j].before){ bool hit=false; for(int k=0;k<3;++k)hit|=rest.HitsSegment(q[k],q[(k+1)%3])||o.Contains(q[k]); n+=hit||rest.Pierces(q[0],q[1],q[2]); } } return n; };
 		int before=count(false),after=count(true); size_t kept=0,had=0; for(auto& x:all){kept+=x.after.size();had+=x.before.size();} std::printf("packed plants: touching pieces %d -> %d\n",before,after); CHECK(before>100); CHECK(after==0); CHECK(kept*4>had); }
 	{ // bend first, cut only what cannot bend
@@ -102,12 +102,22 @@ int main(){
 		std::printf("sliding: %d of 20000 moves ended inside the face, %d free moves were changed\n",into,freed); CHECK(into<200); CHECK(freed==0);
 		const auto none=Guard::Unpack(0.5f,255); const Vec3 m{9,-7,-3}; CHECK(Length(none.Slide(m,{})-m)==0); // ordinary mesh data is not mistaken for a guard
 		int hit=0,held=0,walls=0; float weight=0,least=0; for(auto& v:Tuft().vertices)weight=std::max(weight,v.color[3]); PlantModel tb(Tuft(),blades,hb);
-		for(float x=12;x<=34;x+=2){ Obstacles o; auto b=Box({x,-60,-10},{x+60,60,90}); o.Add(b.v,b.t,true); o.Build(); Field f(o); auto r=f.Place(tb,{}); if(r.state==Result::State::Removed)continue; ++walls; CHECK(r.state==Result::State::Changed); CHECK(r.guarded);
+		for(float x=12;x<=34;x+=2){ Obstacles o; auto b=Box({x,-60,-10},{x+60,60,90}); o.Add(b.v,b.t,true); o.Build(); Field f(o); f.Place(tb,{}); auto r=f.Finish()[0]; if(r.state==Result::State::Removed)continue; ++walls; CHECK(r.state==Result::State::Changed); CHECK(r.guarded);
 			least=0; for(auto& v:r.mesh.vertices)least=std::max(least,v.color[3]); CHECK(least>weight-0.01f);
 			for(auto& v:r.mesh.vertices){ const Vec3 push{v.pos.z*1.2f,0,-v.pos.z*0.3f}; hit+=o.Contains(v.pos+push); held+=o.Contains(v.pos+Guard::Unpack(v.guard,v.leash).Slide(push,{})); } }
 		std::printf("pushed into %d walls: %d points inside without sliding, %d with\n",walls,hit,held); CHECK(walls>3); CHECK(hit>20); CHECK(held==0);
 		Obstacles o; auto b=Box({14,-60,-10},{40,60,90}); o.Add(b.v,b.t,true); o.Build();
-		Transform away; away.move={-500,0,0}; Field f2(o); CHECK(f2.Place(tb,away).state==Result::State::Untouched); }
+		Transform away; away.move={-500,0,0}; Field f2(o); f2.Place(tb,away); CHECK(f2.Finish()[0].state==Result::State::Untouched); }
+	{ // moving together: survives packing, and two plants pushed unequally never pass through each other
+		g.seed(9); for(int i=0;i<20000;++i){ Guard q; q.shares=true; q.rootX=U(g)*60; q.rootY=U(g)*60; q.weight=(U(g)+1)/2; q.share=(U(g)+1)/4; q.groundRoom=(U(g)+1)*30; q.leash=(U(g)+1)*31; Vec3 n{U(g)*0.5f,U(g)*0.5f,1}; q.ground=n*(1/Length(n));
+			const float p=q.Pack(); CHECK(std::isfinite(p)&&std::fabs(p)>=2); const auto r=Guard::Unpack(p,q.PackLeash()); CHECK(r.shares); CHECK(std::fabs(r.rootX-q.rootX)<1.01f&&std::fabs(r.rootY-q.rootY)<1.01f); CHECK(std::fabs(r.weight-q.weight)<0.034f); CHECK(std::fabs(r.share-q.share)<0.009f); CHECK(Dot(r.ground,q.ground)>0.99f); CHECK(r.groundRoom<=q.groundRoom+0.01f); CHECK(r.leash<=q.leash+0.01f); }
+		Obstacles none; none.Build(); PlantModel tb(Tuft(),blades,hb); Field f(none); Transform a,b; b.move={26,0,0}; f.Place(tb,a); f.Place(tb,b); const auto done=f.Finish();
+		auto pushed=[&](bool share){ // somebody shoves the left plant to the right; the right one is not touched
+			std::vector<std::vector<std::array<Vec3,3>>> out; float moved=0; for(int k=0;k<2;++k){ Mesh m=done[k].state==Result::State::Untouched?Tuft():done[k].mesh; const auto& t=k?b:a; auto lean=[&](Vec3 root,float w,Vec3 p){ const Vec3 d=p-root; const float an=(root.x<13?0.9f:0.f)*w*w; return Vec3{d.x*(std::cos(an)-1)+d.z*std::sin(an),0,-d.x*std::sin(an)+d.z*(std::cos(an)-1)}; };
+				for(auto& v:m.vertices){ const Vec3 p=t.Apply(v.pos); Vec3 d=lean(t.move,v.color[3],p); const auto q=Guard::Unpack(v.guard,v.leash); if(share&&q.shares)d=d*(1-q.share)+lean(q.Root(t),q.weight,p)*q.share; if(k)moved=std::max(moved,Length(d)); v.pos=t.Undo(p+d); } out.push_back(tb.Visible(m,t)); }
+			Obstacles left(none,out[0]); int n=0; for(auto& q:out[1])n+=left.HitsSegment(q[0],q[1])||left.HitsSegment(q[1],q[2])||left.HitsSegment(q[2],q[0])||left.Pierces(q[0],q[1],q[2]); return std::pair{n,moved}; };
+		const auto [apart,stillness]=pushed(false); const auto [together,carried]=pushed(true); std::printf("one plant shoved into another: %d touching pieces apart, %d moving together; the neighbour is carried %.1f units\n",apart,together,carried);
+		CHECK(done[0].state==Result::State::Changed); CHECK(stillness==0); CHECK(carried>2); CHECK(apart>20); CHECK(together*3<apart); }
 	{ // a hollow house (no floor, open door side) still counts as inside; a bare roof does not
 		auto b=Box({-100,-100,0},{100,100,120}); std::vector<std::array<std::uint32_t,3>> open; for(auto t:b.t){Vec3 n=Cross(b.v[t[1]]-b.v[t[0]],b.v[t[2]]-b.v[t[0]]); if(n.z<0)continue; open.push_back(t);} Solid house{b.v,open}; auto o=Make(house); CHECK(o.Contains({0,0,40})); CHECK(!o.Contains({0,0,140})); CHECK(!o.Contains({160,0,40}));
 		std::vector<std::array<std::uint32_t,3>> top; for(auto t:b.t){Vec3 n=Cross(b.v[t[1]]-b.v[t[0]],b.v[t[2]]-b.v[t[0]]); if(n.z>0)top.push_back(t);} CHECK(!Make(Solid{b.v,top}).Contains({0,0,10})); }

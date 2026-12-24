@@ -92,13 +92,24 @@ namespace ft
 		Vec3 face, ground;                  // model space, pointing away from the surface
 		float faceRoom{ Reach }, groundRoom{ Reach };  // world units it can move before touching
 		float leash{ Reach };                          // world units to the next face, one the two planes miss
+		// Or, for a point close to another swaying plant: that plant, so the two move together.
+		// Its root is measured from this plant's root. share runs from 0 to a half; at a half
+		// both plants move by the same amount, the average of what each would do alone.
+		bool shares{};
+		float rootX{}, rootY{};  // world units, up to 60
+		float weight{};          // the neighbour's own wind weight at that point
+		float share{};
+		static constexpr float Together = 32;  // distance at which plants start to feel each other
 		float Pack() const;
 		std::uint8_t PackLeash() const;
 		static Guard Unpack(float packed, std::uint8_t leash);
+		Vec3 Root(const Transform& transform) const;  // the neighbour's root in the world
 		Vec3 Slide(Vec3 move, const Transform& transform) const;  // same maths as the shader
 	};
-	// Fills in guard for every vertex. True if any object is close enough to matter.
-	bool AddGuards(Mesh& mesh, const Transform& transform, const Obstacles& obstacles);
+	// A bit of a swaying plant that others may press against
+	struct Tissue { std::array<Vec3, 3> at; float weight; std::uint32_t owner; Vec3 root; };
+	// Fills in guard for every vertex. True if anything is close enough to matter.
+	bool AddGuards(Mesh& mesh, const Transform& transform, const Obstacles& obstacles, const std::vector<Tissue>& neighbours = {});
 
 	// Everything a plant may clip: objects, plus the landscape as separate height tiles,
 	// because plants are rooted in the ground and only their upper parts must stay out of it.
@@ -173,7 +184,7 @@ namespace ft
 		// rebuild: return its mesh even when nothing had to change.
 		Result Trim(const Transform& transform, const Obstacles& obstacles, std::uint32_t only = All, bool rebuild = false) const;
 		// Everything visible of a mesh, as small triangles in world space
-		std::vector<std::array<Vec3, 3>> Visible(const Mesh& mesh, const Transform& transform) const;
+		std::vector<std::array<Vec3, 3>> Visible(const Mesh& mesh, const Transform& transform, std::vector<float>* weights = nullptr) const;
 		std::pair<Vec3, Vec3> Bounds(const Transform& transform) const;
 		// Last resort: takes out any visible sliver that still touches something
 		int Scrub(Mesh& mesh, const Transform& transform, const Obstacles& obstacles) const;
@@ -252,20 +263,43 @@ namespace ft
 		std::vector<Meeting> native;             // section pairs that meet in the original
 	};
 
-	// Settles plants one after another so that none crosses an object, the ground, or a plant
-	// placed before it. Add the plants that should keep their shape first (shrubs, then grass).
+	// Settles plants so that none crosses an object, the ground, or another plant. Where two
+	// plants meet, both give way. Models must outlive the field.
 	class Field
 	{
 	public:
 		explicit Field(const Obstacles& a_world) : world(a_world) {}
-		Result Place(const PlantModel& model, const Transform& transform);
+		// sways: drawn as grass, so wind and characters move it. Other plants stand still.
+		std::size_t Place(const PlantModel& model, const Transform& transform, bool sways = true);
+		// Everything placed so far, in order. Earlier plants may have moved for later ones.
+		std::vector<Result> Finish() const;
+		int shared{};  // times two or more plants gave way to each other
 
 	private:
+		using Triangles = std::vector<std::array<Vec3, 3>>;
+		struct Unit  // one separately rooted plant
+		{
+			std::uint32_t item{}, plant{};
+			Transform seat;
+			Vec3 shift, foot;
+			bool moved{};
+			Result result;
+			Triangles tissue;
+			std::vector<float> weights;
+			float area{}, height{};
+		};
+		struct Item { const PlantModel* model; Transform transform; bool sways; std::vector<std::uint32_t> units; };
 		static constexpr float Tile = 48;
-		std::vector<std::array<Vec3, 3>> Near(Vec3 low, Vec3 high) const;
-		void Settle(const std::vector<std::array<Vec3, 3>>& tissue);
+		struct Bit { std::uint32_t unit, index; };
+		std::vector<Bit> Near(Vec3 low, Vec3 high) const;
+		void Fit(Unit& unit, const Triangles& others) const;
+		void Settle(std::uint32_t unit);
+		void Lift(std::uint32_t unit);
+		void Add(std::uint32_t unit);
+		std::pair<Vec3, Vec3> Room(const Unit& unit) const;
 		const Obstacles& world;
-		std::vector<std::array<Vec3, 3>> settled;
-		std::map<std::pair<int, int>, std::vector<std::uint32_t>> tiles;
+		std::vector<Item> items;
+		std::vector<Unit> units;
+		std::map<std::pair<int, int>, std::vector<Bit>> tiles;
 	};
 }

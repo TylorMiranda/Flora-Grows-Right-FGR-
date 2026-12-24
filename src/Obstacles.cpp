@@ -236,7 +236,7 @@ namespace ft
 
 	float Obstacles::NearestBeyond(Vec3 p, float reach, Vec3 q, Vec3 n) const
 	{
-		float best = reach;
+		float best = world ? world->NearestBeyond(p, reach, q, n) : reach;
 		Walk(p - Vec3{ reach, reach, reach }, p + Vec3{ reach, reach, reach }, [&](const Tri& t) {
 			const std::array<Vec3, 3> c{ t.a, t.b, t.c };
 			std::array<Vec3, 4> kept;

@@ -1,3 +1,5 @@
+#include <optional>
+#include <set>
 #include "FoliageTrim.h"
 #include <algorithm>
 #include <limits>
@@ -85,8 +87,34 @@ namespace ft
 		}
 		if (Opaque((uv[0][0] + uv[1][0] + uv[2][0]) / 3, (uv[0][1] + uv[1][1] + uv[2][1]) / 3))
 			return true;
-		for (int j = y0; j <= y1; ++j)
-			for (int i = x0; i <= x1; ++i) {
+		for (int j = y0; j <= y1; ++j) {
+			// Only the stretch of this row that the triangle covers, and only if anything is there
+			float left = 1e30f, right = -1e30f;
+			for (int k = 0; k < 3; ++k) {
+				const int m = (k + 1) % 3;
+				const float top = std::max(std::min(y[k], y[m]), float(j)), end = std::min(std::max(y[k], y[m]), float(j + 1));
+				if (top > end)
+					continue;
+				const float slope = y[m] != y[k] ? (x[m] - x[k]) / (y[m] - y[k]) : 0;
+				for (float q : { top, end }) {
+					const float at = y[m] != y[k] ? x[k] + (q - y[k]) * slope : x[k];
+					left = std::min(left, at);
+					right = std::max(right, at);
+				}
+				if (y[m] == y[k]) {
+					left = std::min({ left, x[k], x[m] });
+					right = std::max({ right, x[k], x[m] });
+				}
+			}
+			const int from = std::max(x0, int(std::floor(left)) - 1), to = std::min(x1, int(std::floor(right)) + 1);
+			if (from > to)
+				continue;
+			if (const int a = wrap(from, width), b = a + to - from, c = wrap(j, height); !below.empty() && b < width) {
+				auto count = [&](int i, int row) { return below[std::size_t(row) * (width + 1) + i]; };
+				if (count(b + 1, c + 1) - count(a, c + 1) - count(b + 1, c) + count(a, c) == 0)
+					continue;
+			}
+			for (int i = from; i <= to; ++i) {
 				if (texels[std::size_t(wrap(j, height)) * width + wrap(i, width)] < threshold)
 					continue;
 				bool out = false;
@@ -99,6 +127,7 @@ namespace ft
 				if (!out)
 					return true;
 			}
+		}
 		return false;
 	}
 
@@ -778,7 +807,7 @@ namespace ft
 		return found;
 	}
 
-	std::vector<std::array<Vec3, 3>> PlantModel::Visible(const Mesh& mesh, const Transform& transform) const
+	std::vector<std::array<Vec3, 3>> PlantModel::Visible(const Mesh& mesh, const Transform& transform, std::vector<float>* weights) const
 	{
 		std::vector<std::array<Vec3, 3>> out;
 		const float size = std::max(2.f, settings.detail);
@@ -799,6 +828,10 @@ namespace ft
 					const bool seen = alpha->Touches({ uv(g[0]), uv(g[1]), uv(g[2]) });
 					if (!seen)
 						return;
+				}
+				if (weights) {
+					const float f = float(g[0].first + g[1].first + g[2].first) / (3 * n), h = float(g[0].second + g[1].second + g[2].second) / (3 * n);
+					weights->push_back(a.color[3] + (b.color[3] - a.color[3]) * f + (c.color[3] - a.color[3]) * h);
 				}
 				out.push_back({ transform.Apply(at(float(g[0].first), float(g[0].second))), transform.Apply(at(float(g[1].first), float(g[1].second))), transform.Apply(at(float(g[2].first), float(g[2].second))) });
 			};
@@ -915,106 +948,273 @@ namespace ft
 		return { wl, wh };
 	}
 
-	std::vector<std::array<Vec3, 3>> Field::Near(Vec3 low, Vec3 high) const
+	std::vector<Field::Bit> Field::Near(Vec3 low, Vec3 high) const
 	{
-		std::vector<std::uint32_t> ids;
+		std::vector<Bit> out;
 		for (int x = int(std::floor(low.x / Tile)); x <= int(std::floor(high.x / Tile)); ++x)
 			for (int y = int(std::floor(low.y / Tile)); y <= int(std::floor(high.y / Tile)); ++y)
 				if (const auto it = tiles.find({ x, y }); it != tiles.end())
-					ids.insert(ids.end(), it->second.begin(), it->second.end());
-		std::sort(ids.begin(), ids.end());
-		ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-		std::vector<std::array<Vec3, 3>> out;
-		for (auto i : ids) {
-			const auto& t = settled[i];
-			auto beyond = [&](float Vec3::*axis) { return std::min({ t[0].*axis, t[1].*axis, t[2].*axis }) > high.*axis || std::max({ t[0].*axis, t[1].*axis, t[2].*axis }) < low.*axis; };
-			if (!beyond(&Vec3::x) && !beyond(&Vec3::y) && !beyond(&Vec3::z))
-				out.push_back(t);
-		}
+					for (auto b : it->second) {
+						const auto& t = units[b.unit].tissue[b.index];
+						auto beyond = [&](float Vec3::*axis) { return std::min({ t[0].*axis, t[1].*axis, t[2].*axis }) > high.*axis || std::max({ t[0].*axis, t[1].*axis, t[2].*axis }) < low.*axis; };
+						if (!beyond(&Vec3::x) && !beyond(&Vec3::y) && !beyond(&Vec3::z))
+							out.push_back(b);
+					}
+		std::sort(out.begin(), out.end(), [](Bit a, Bit b) { return std::pair(a.unit, a.index) < std::pair(b.unit, b.index); });
+		out.erase(std::unique(out.begin(), out.end(), [](Bit a, Bit b) { return a.unit == b.unit && a.index == b.index; }), out.end());
 		return out;
 	}
 
-	void Field::Settle(const std::vector<std::array<Vec3, 3>>& tissue)
+	void Field::Settle(std::uint32_t id)
 	{
-		for (const auto& t : tissue) {
-			const auto id = std::uint32_t(settled.size());
-			settled.push_back(t);
+		for (std::uint32_t i = 0; i < units[id].tissue.size(); ++i) {
+			const auto& t = units[id].tissue[i];
 			const auto [x0, x1] = std::minmax({ t[0].x, t[1].x, t[2].x });
 			const auto [y0, y1] = std::minmax({ t[0].y, t[1].y, t[2].y });
 			for (int x = int(std::floor(x0 / Tile)); x <= int(std::floor(x1 / Tile)); ++x)
 				for (int y = int(std::floor(y0 / Tile)); y <= int(std::floor(y1 / Tile)); ++y)
-					tiles[{ x, y }].push_back(id);
+					tiles[{ x, y }].push_back({ id, i });
 		}
 	}
 
-	Result Field::Place(const PlantModel& model, const Transform& transform)
+	void Field::Lift(std::uint32_t id)
 	{
-		Result total;
-		std::vector<Result> each;
-		bool changed = false;
+		for (auto& [_, bits] : tiles)
+			std::erase_if(bits, [&](Bit b) { return b.unit == id; });
+	}
+
+	std::pair<Vec3, Vec3> Field::Room(const Unit& u) const
+	{
+		const auto [low, high] = items[u.item].model->PlantBounds(u.plant, u.seat);
+		const float spread = (high.z - low.z) * 0.75f;  // room a bent shoot can swing into
+		return { low - Vec3{ spread, spread, spread }, high + Vec3{ spread, spread, spread } };
+	}
+
+	// Grows one plant clear of the world and the given tissue
+	void Field::Fit(Unit& u, const Triangles& others) const
+	{
+		const auto& model = *items[u.item].model;
+		const Obstacles around(world, others);
+		auto& r = u.result;
+		r = model.Trim(u.seat, around, u.plant, true);
+		if (r.state != Result::State::Removed) {
+			r.slivers = model.Scrub(r.mesh, u.seat, around);
+			if (r.mesh.triangles.empty())
+				r.state = Result::State::Removed;
+			else if (r.slivers)
+				r.state = Result::State::Changed;
+		}
+		u.tissue.clear();
+		u.weights.clear();
+		u.area = 0;
+		if (r.state == Result::State::Removed)
+			return;
+		u.tissue = model.Visible(r.mesh, u.seat, &u.weights);
+		for (const auto& t : u.tissue)
+			u.area += Length(Cross(t[1] - t[0], t[2] - t[0])) * 0.5f;
+	}
+
+	// Two plants that meet both bend, as they would growing side by side. The newcomer first
+	// grows as if the others had leaned out of its way, then the others grow around it for real.
+	void Field::Add(std::uint32_t id)
+	{
+		auto& mine = units[id];
+		Fit(mine, {});
+		if (mine.result.state == Result::State::Removed)
+			return;
+		const auto [low, high] = Room(mine);
+		const auto near = Near(low, high);
+		std::set<std::uint32_t> touched;
+		{
+			Obstacles self;
+			std::vector<Vec3> v;
+			std::vector<std::array<std::uint32_t, 3>> t;
+			for (const auto& q : mine.tissue) {
+				const auto n = std::uint32_t(v.size());
+				v.insert(v.end(), q.begin(), q.end());
+				t.push_back({ n, n + 1, n + 2 });
+			}
+			self.Add(v, t, false);
+			self.Build();
+			for (auto b : near) {
+				const auto& q = units[b.unit].tissue[b.index];
+				if (!touched.contains(b.unit) && (self.HitsSegment(q[0], q[1]) || self.HitsSegment(q[1], q[2]) || self.HitsSegment(q[2], q[0]) || self.Pierces(q[0], q[1], q[2])))
+					touched.insert(b.unit);
+			}
+		}
+		if (touched.empty())
+			return;
+		const float natural = mine.area;
+		Triangles others;
+		for (auto b : near)
+			others.push_back(units[b.unit].tissue[b.index]);
+		std::optional<Unit> alone;  // only worked out when sharing costs tissue
+		auto aloneLoss = [&] {
+			if (!alone) {
+				alone = mine;
+				Fit(*alone, others);
+			}
+			return natural - alone->area;
+		};
+
+		// Only the closest few move; a plant deep in a crowd does not push all of it around
+		std::vector<std::uint32_t> giving;
+		for (auto u : touched)
+			if (units[u].item != mine.item)  // contact within one mesh is mostly the artist's
+				giving.push_back(u);
+		auto away = [&](std::uint32_t u) { return std::hypot(units[u].foot.x - mine.foot.x, units[u].foot.y - mine.foot.y); };
+		std::sort(giving.begin(), giving.end(), [&](auto a, auto b) { return away(a) < away(b); });
+		giving.resize(std::min<std::size_t>(giving.size(), 3));
+		for (float lean : giving.empty() ? std::vector<float>{} : std::vector{ 0.25f, 0.5f }) {
+			if (lean > 0.3f && aloneLoss() < natural * 0.15f)
+				break;
+			Triangles leaned;
+			for (auto b : near) {
+				auto t = units[b.unit].tissue[b.index];
+				if (std::find(giving.begin(), giving.end(), b.unit) != giving.end()) {
+					const auto& u = units[b.unit];
+					Vec3 out{ u.foot.x - mine.foot.x, u.foot.y - mine.foot.y, 0 };
+					out = Length(out) > 0.1f ? out * (1 / Length(out)) : Vec3{ 1, 0, 0 };
+					for (auto& p : t) {
+						const Vec3 d = p - u.foot;
+						const float a = lean * std::clamp(d.z / std::max(1.f, u.height), 0.f, 1.f), along = Dot(d, out);
+						p = p + out * (along * (std::cos(a) - 1) + d.z * std::sin(a)) + Vec3{ 0, 0, -along * std::sin(a) + d.z * (std::cos(a) - 1) };
+					}
+				}
+				leaned.push_back(t);
+			}
+			Unit first = mine;
+			Fit(first, leaned);
+			if (first.result.state == Result::State::Removed)
+				continue;
+			float loss = natural - first.area;
+			if (loss > natural * 0.01f && loss > aloneLoss() + natural * 0.01f)
+				continue;
+			std::map<std::uint32_t, Unit> now;
+			for (auto g : giving) {
+				Unit u = units[g];
+				const auto [l, h] = Room(u);
+				Triangles rest = first.tissue;
+				for (auto b : Near(l, h))
+					if (b.unit != g && !now.contains(b.unit))
+						rest.push_back(units[b.unit].tissue[b.index]);
+				for (const auto& [_, o] : now)
+					rest.insert(rest.end(), o.tissue.begin(), o.tissue.end());
+				Fit(u, rest);
+				loss += units[g].area - u.area;
+				now.emplace(g, std::move(u));
+			}
+			if (loss > natural * 0.01f && loss > aloneLoss() + natural * 0.01f)
+				continue;
+			for (auto& [g, u] : now) {
+				Lift(g);
+				units[g] = std::move(u);
+				Settle(g);
+			}
+			mine = std::move(first);
+			++shared;
+			return;
+		}
+		aloneLoss();
+		mine = std::move(*alone);
+	}
+
+	std::size_t Field::Place(const PlantModel& model, const Transform& transform, bool sways)
+	{
+		const auto item = std::uint32_t(items.size());
+		items.push_back({ &model, transform, sways, {} });
 		for (std::uint32_t k = 0; k < model.PlantCount(); ++k) {
+			Unit u;
+			u.item = item;
+			u.plant = k;
+			u.seat = transform;
 			// Stand each plant on the ground under its own base, not under the middle of the mesh
-			Transform seat = transform;
-			Vec3 shift;
 			float ground;
 			Vec3 normal;
 			const Vec3 foot = transform.Apply(model.Foot(k));
 			if (world.Ground(foot.x, foot.y, ground, normal) && std::fabs(ground - foot.z) > 1) {
-				seat.move.z += ground - foot.z;
-				shift = transform.TurnBack({ 0, 0, ground - foot.z }) * (1 / transform.scale);
+				u.seat.move.z += ground - foot.z;
+				u.shift = transform.TurnBack({ 0, 0, ground - foot.z }) * (1 / transform.scale);
+				u.moved = true;
 			}
-			const bool moved = seat.move.z != transform.move.z;
-			auto [low, high] = model.PlantBounds(k, seat);
-			const float spread = (high.z - low.z) * 0.75f;  // room a bent shoot can swing into
-			const Obstacles around(world, Near(low - Vec3{ spread, spread, spread }, high + Vec3{ spread, spread, spread }));
-			auto r = model.Trim(seat, around, k, true);
-			if (r.state != Result::State::Removed) {
-				r.slivers = model.Scrub(r.mesh, seat, around);
-				if (r.mesh.triangles.empty())
-					r.state = Result::State::Removed;
-				else if (r.slivers)
-					r.state = Result::State::Changed;
-			}
-			if (r.state != Result::State::Removed) {
-				Settle(model.Visible(r.mesh, seat));
-				if (AddGuards(r.mesh, seat, world)) {
-					r.guarded = true;
-					r.state = Result::State::Changed;
-				}
-				if (moved) {
-					for (auto& v : r.mesh.vertices)
-						v.pos = v.pos + shift;
-					r.state = Result::State::Changed;
-					r.reseated = 1;
-				}
-			}
-			changed |= r.state != Result::State::Untouched;
-			each.push_back(std::move(r));
+			u.foot = u.seat.Apply(model.Foot(k));
+			u.height = model.PlantBounds(k, u.seat).second.z - u.foot.z;
+			const auto id = std::uint32_t(units.size());
+			units.push_back(std::move(u));
+			items[item].units.push_back(id);
+			Add(id);
+			Settle(id);
 		}
-		if (!changed)
-			return total;
-		total.state = Result::State::Removed;
-		for (const auto& r : each) {
-			total.plantsRemoved += r.plantsRemoved;
-			total.bent += r.bent;
-			total.forced += r.forced;
-			total.sectionsRemoved += r.sectionsRemoved;
-			total.leavesRemoved += r.leavesRemoved;
-			total.nubs += r.nubs;
-			total.slivers += r.slivers;
-			total.reseated += r.reseated;
-			total.guarded |= r.guarded;
-			if (r.state == Result::State::Removed)
-				continue;
-			total.state = Result::State::Changed;
-			const auto base = std::uint32_t(total.mesh.vertices.size());
-			total.mesh.vertices.insert(total.mesh.vertices.end(), r.mesh.vertices.begin(), r.mesh.vertices.end());
-			for (auto t : r.mesh.triangles)
-				total.mesh.triangles.push_back({ t[0] + base, t[1] + base, t[2] + base });
-			total.mesh.alphaTested.insert(total.mesh.alphaTested.end(), r.mesh.alphaTested.begin(), r.mesh.alphaTested.end());
-			total.mesh.shape.insert(total.mesh.shape.end(), r.mesh.shape.begin(), r.mesh.shape.end());
+		return item;
+	}
+
+	std::vector<Result> Field::Finish() const
+	{
+		std::vector<Result> out;
+		for (std::uint32_t i = 0; i < items.size(); ++i) {
+			const auto& item = items[i];
+			std::vector<Result> each;
+			bool changed = false;
+			for (auto id : item.units) {
+				auto r = units[id].result;
+				if (r.state != Result::State::Removed) {
+					if (item.sways) {
+						// Plants that stand still are faces to slide along; the rest move with this one
+						auto [low, high] = Room(units[id]);
+						const Vec3 reach{ Guard::Reach, Guard::Reach, Guard::Reach };
+						Triangles still;
+						std::vector<Tissue> moving;
+						for (auto b : Near(low - reach, high + reach)) {
+							const auto& u = units[b.unit];
+							if (u.item == i)
+								continue;
+							if (items[u.item].sways)
+								moving.push_back({ u.tissue[b.index], u.weights[b.index], u.item, items[u.item].transform.move });
+							else
+								still.push_back(u.tissue[b.index]);
+						}
+						if (AddGuards(r.mesh, units[id].seat, Obstacles(world, still), moving)) {
+							r.guarded = true;
+							r.state = Result::State::Changed;
+						}
+					}
+					if (units[id].moved) {
+						for (auto& v : r.mesh.vertices)
+							v.pos = v.pos + units[id].shift;
+						r.state = Result::State::Changed;
+						r.reseated = 1;
+					}
+				}
+				changed |= r.state != Result::State::Untouched;
+				each.push_back(std::move(r));
+			}
+			Result total;
+			if (changed) {
+				total.state = Result::State::Removed;
+				for (const auto& r : each) {
+					total.plantsRemoved += r.plantsRemoved;
+					total.bent += r.bent;
+					total.forced += r.forced;
+					total.sectionsRemoved += r.sectionsRemoved;
+					total.leavesRemoved += r.leavesRemoved;
+					total.nubs += r.nubs;
+					total.slivers += r.slivers;
+					total.reseated += r.reseated;
+					total.guarded |= r.guarded;
+					if (r.state == Result::State::Removed)
+						continue;
+					total.state = Result::State::Changed;
+					const auto base = std::uint32_t(total.mesh.vertices.size());
+					total.mesh.vertices.insert(total.mesh.vertices.end(), r.mesh.vertices.begin(), r.mesh.vertices.end());
+					for (auto t : r.mesh.triangles)
+						total.mesh.triangles.push_back({ t[0] + base, t[1] + base, t[2] + base });
+					total.mesh.alphaTested.insert(total.mesh.alphaTested.end(), r.mesh.alphaTested.begin(), r.mesh.alphaTested.end());
+					total.mesh.shape.insert(total.mesh.shape.end(), r.mesh.shape.begin(), r.mesh.shape.end());
+				}
+			}
+			out.push_back(std::move(total));
 		}
-		return total;
+		return out;
 	}
 
 	std::vector<Vec3> PlantModel::Centres() const
