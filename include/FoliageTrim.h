@@ -8,6 +8,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace ft
@@ -28,6 +29,7 @@ namespace ft
 		Vec3 pos, normal;
 		float u{}, v{};
 		std::array<float, 4> color{ 1, 1, 1, 1 };  // alpha carries wind weight in Skyrim grass
+		Vec3 tangent, bitangent;
 	};
 
 	struct Mesh
@@ -35,6 +37,7 @@ namespace ft
 		std::vector<Vertex> vertices;
 		std::vector<std::array<std::uint32_t, 3>> triangles;
 		std::vector<std::uint8_t> alphaTested;  // per triangle: 1 = leaf/blade card, 0 = solid
+		std::vector<std::uint8_t> shape;        // per triangle: which shape of the file it came from
 	};
 
 	struct AlphaMap  // diffuse alpha channel; leave empty for opaque meshes
@@ -42,6 +45,7 @@ namespace ft
 		int width{}, height{};
 		std::vector<std::uint8_t> texels;
 		std::uint8_t threshold{ 128 };
+		bool Opaque(float u, float v) const;
 	};
 
 	enum class Kind { Herbaceous, Woody };
@@ -64,11 +68,8 @@ namespace ft
 		std::array<Vec3, 3> rot{ Vec3{ 1, 0, 0 }, Vec3{ 0, 1, 0 }, Vec3{ 0, 0, 1 } };
 		Vec3 move;
 		float scale{ 1 };
-		Vec3 Apply(Vec3 p) const
-		{
-			p = p * scale;
-			return Vec3{ Dot(rot[0], p), Dot(rot[1], p), Dot(rot[2], p) } + move;
-		}
+		Vec3 Turn(Vec3 v) const { return { Dot(rot[0], v), Dot(rot[1], v), Dot(rot[2], v) }; }
+		Vec3 Apply(Vec3 p) const { return Turn(p * scale) + move; }
 	};
 
 	// Objects a plant may clip. Never add terrain: plants are supposed to enter it.
@@ -108,7 +109,8 @@ namespace ft
 	class PlantModel
 	{
 	public:
-		PlantModel(Mesh source, const AlphaMap& alpha, const Settings& settings);
+		PlantModel(Mesh source, const AlphaMap& alpha, const Settings& settings) : PlantModel(std::move(source), std::vector{ alpha }, settings) {}
+		PlantModel(Mesh source, const std::vector<AlphaMap>& alphas, const Settings& settings);  // one map per shape
 		Result Trim(const Transform& transform, const Obstacles& obstacles) const;
 		std::uint32_t PlantCount() const { return plantCount; }
 		std::size_t PieceCount() const { return pieces.size(); }
@@ -124,11 +126,12 @@ namespace ft
 			float AngleAt(Vec3 p) const;
 		};
 		bool FindBend(std::uint32_t top, const std::vector<std::uint8_t>& member, const Transform& transform, const Obstacles& obstacles, Bend& bend) const;
-		struct Piece { std::array<std::uint32_t, 3> v; std::uint32_t source; };
+		struct Piece { std::array<std::uint32_t, 3> v; std::uint32_t source, cell; };
+		struct Grid { std::uint32_t first; int n; std::uint32_t At(int i, int j) const { return first + std::uint32_t(i * (2 * n + 3 - i) / 2 + j); } };
 		struct Link { std::uint32_t to; float length; };
-		struct Section { bool leaf{}, crown{}; std::uint32_t entry{}; float buried{}; std::int32_t parent{ -1 }; float start{ 1e30f }, end{}, reach{}, low{ 1e30f }; std::vector<std::uint32_t> children; };
+		struct Section { bool leaf{}, crown{}, loose{}; std::uint32_t entry{}; float buried{}; std::int32_t parent{ -1 }; float start{ 1e30f }, end{}, reach{}, low{ 1e30f }; std::vector<std::uint32_t> children; };
 
-		void Subdivide(const AlphaMap& alpha);
+		void Subdivide(const std::vector<AlphaMap>& alphas);
 		void DropTransparent();
 		void Connect();
 		void Measure();
@@ -141,7 +144,7 @@ namespace ft
 		std::vector<std::uint32_t> point;        // render vertex -> welded point
 		std::vector<Vec3> points;
 		std::vector<Piece> pieces;
-		std::vector<Piece> fringe;               // mostly transparent pieces bordering a card's tissue
+		std::vector<Piece> fringe;               // mostly transparent pieces: blade edges and specks
 		std::vector<std::vector<Link>> links;
 		std::vector<std::array<std::uint32_t, 2>> edges;
 		std::vector<float> distance;             // along the plant, from the ground
@@ -150,6 +153,8 @@ namespace ft
 		std::vector<std::uint32_t> part;         // connected piece of mesh each point belongs to
 		std::vector<std::uint32_t> plant;        // which separately rooted plant each point belongs to
 		std::uint32_t plantCount{};
+		std::vector<Grid> grids;                 // per source triangle: its split points in verts
+		std::vector<std::uint8_t> floating;      // per piece of mesh: hangs in the air, touching nothing
 		std::vector<float> buried;               // per piece: how deep a branch base sits in its parent
 		std::vector<std::uint8_t> hangingLeaf;   // card joined to the plant rather than rooted
 		std::vector<Section> sections;

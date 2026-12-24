@@ -4,6 +4,7 @@
 #include <map>
 #include <numeric>
 #include <queue>
+#include <tuple>
 #include <unordered_map>
 
 namespace ft
@@ -20,6 +21,8 @@ namespace ft
 			r.normal = r.normal * (1 / l);
 		r.u = a.u + (b.u - a.u) * t;
 		r.v = a.v + (b.v - a.v) * t;
+		r.tangent = a.tangent + (b.tangent - a.tangent) * t;
+		r.bitangent = a.bitangent + (b.bitangent - a.bitangent) * t;
 		for (int i = 0; i < 4; ++i)
 			r.color[i] = a.color[i] + (b.color[i] - a.color[i]) * t;
 		return r;
@@ -36,11 +39,12 @@ namespace ft
 	};
 	static Cell CellOf(Vec3 p, float size) { return { int(std::floor(p.x / size)), int(std::floor(p.y / size)), int(std::floor(p.z / size)) }; }
 
-	PlantModel::PlantModel(Mesh a_source, const AlphaMap& alpha, const Settings& a_settings) :
+	PlantModel::PlantModel(Mesh a_source, const std::vector<AlphaMap>& alphas, const Settings& a_settings) :
 		settings(a_settings), source(std::move(a_source))
 	{
 		source.alphaTested.resize(source.triangles.size(), 0);
-		Subdivide(alpha);
+		source.shape.resize(source.triangles.size(), 0);
+		Subdivide(alphas);
 		DropTransparent();
 		Connect();
 		Measure();
@@ -48,15 +52,15 @@ namespace ft
 		BuildSections();
 	}
 
-	static bool Opaque(const AlphaMap& map, float u, float v)
+	bool AlphaMap::Opaque(float u, float v) const
 	{
 		u -= std::floor(u);
 		v -= std::floor(v);
-		const int x = std::min(int(u * map.width), map.width - 1), y = std::min(int(v * map.height), map.height - 1);
-		return map.texels[std::size_t(y) * map.width + x] >= map.threshold;
+		const int x = std::min(int(u * width), width - 1), y = std::min(int(v * height), height - 1);
+		return texels[std::size_t(y) * width + x] >= threshold;
 	}
 
-	void PlantModel::Subdivide(const AlphaMap& alpha)
+	void PlantModel::Subdivide(const std::vector<AlphaMap>& alphas)
 	{
 		low = { Far, Far, Far };
 		high = { -Far, -Far, -Far };
@@ -103,56 +107,56 @@ namespace ft
 
 		for (std::uint32_t s = 0; s < source.triangles.size(); ++s) {
 			const auto& t = source.triangles[s];
-			const int n = std::clamp(int(std::ceil(longest[find(corner[t[0]])] / settings.detail)), 1, 64);
+			// A power of two, so clean areas can be merged back into large triangles
+			const float wanted = longest[find(corner[t[0]])] / settings.detail;
+			int n = 1;
+			while (n < 64 && float(n) * 1.42f < wanted)
+				n *= 2;
 			const Vertex &a = source.vertices[t[0]], &b = source.vertices[t[1]], &c = source.vertices[t[2]];
-			auto at = [&](float i, float j) {  // barycentric position on the split grid
-				const float w = i + j;
-				return w <= 0 ? a : Mix(a, Mix(b, c, j / w), w / n);
-			};
-			const bool useAlpha = source.alphaTested[s] && !alpha.texels.empty();
-			auto visible = [&](std::array<Vertex, 3>& p) {
-				if (!useAlpha)
-					return true;
-				// Majority of samples: keeps thin blades joined without fusing neighbours
-				int hit = 0;
-				const Vertex mid = Mix(Mix(p[0], p[1], 0.5f), p[2], 1 / 3.f);
-				for (int i = 0; i < 3; ++i) {
-					const auto q = Mix(p[i], mid, 0.4f);
-					hit += Opaque(alpha, q.u, q.v);
+			const auto* alpha = source.alphaTested[s] && source.shape[s] < alphas.size() && !alphas[source.shape[s]].texels.empty() ? &alphas[source.shape[s]] : nullptr;
+			grids.push_back({ std::uint32_t(verts.size()), n });
+			for (int i = 0; i <= n; ++i)
+				for (int j = 0; i + j <= n; ++j) {
+					const int w = i + j;
+					verts.push_back(w == 0 ? a : Mix(a, Mix(b, c, float(j) / w), float(w) / n));
+					point.push_back(addPoint(verts.back().pos));
 				}
-				return hit + 2 * Opaque(alpha, mid.u, mid.v) >= 2;
+			// Percent of a piece that is visible. Thin stems need close sampling to be seen at all.
+			auto coverage = [&](const std::array<std::uint32_t, 3>& v) {
+				if (!alpha)
+					return 100;
+				constexpr int Steps = 7;
+				int hit = 0, all = 0;
+				for (int i = 0; i < Steps; ++i)
+					for (int j = 0; i + j < Steps; ++j, ++all) {
+						const float x = (i + 0.33f) / Steps, y = (j + 0.33f) / Steps, z = 1 - x - y;
+						hit += alpha->Opaque(verts[v[0]].u * z + verts[v[1]].u * x + verts[v[2]].u * y, verts[v[0]].v * z + verts[v[1]].v * x + verts[v[2]].v * y);
+					}
+				return hit * 100 / all;
 			};
-			std::map<std::pair<int, int>, std::uint32_t> local;
-			auto emit = [&](std::array<std::pair<int, int>, 3> g) {
-				std::array<Vertex, 3> p;
-				for (int i = 0; i < 3; ++i)
-					p[i] = at(float(g[i].first), float(g[i].second));
-				const bool solid = visible(p);
-				Piece piece{ {}, s };
-				for (int i = 0; i < 3; ++i) {
-					auto [it, fresh] = local.try_emplace(g[i], std::uint32_t(verts.size()));
-					if (fresh) {
-						verts.push_back(p[i]);
-						point.push_back(addPoint(p[i].pos));
-					}
-					if (solid) {
-						low = { std::min(low.x, p[i].pos.x), std::min(low.y, p[i].pos.y), std::min(low.z, p[i].pos.z) };
-						high = { std::max(high.x, p[i].pos.x), std::max(high.y, p[i].pos.y), std::max(high.z, p[i].pos.z) };
-					}
-					piece.v[i] = it->second;
+			auto emit = [&](std::array<std::uint32_t, 3> v, std::uint32_t cell) {
+				const int seen = coverage(v);
+				if (!seen)
+					return;
+				(seen >= 25 ? pieces : fringe).push_back({ v, s, cell });
+				for (auto i : v) {
+					const auto p = verts[i].pos;
+					low = { std::min(low.x, p.x), std::min(low.y, p.y), std::min(low.z, p.z) };
+					high = { std::max(high.x, p.x), std::max(high.y, p.y), std::max(high.z, p.z) };
 				}
-				(solid ? pieces : fringe).push_back(piece);
 			};
+			const auto g = grids.back();
 			for (int i = 0; i < n; ++i)
 				for (int j = 0; i + j < n; ++j) {
-					emit({ { { i, j }, { i + 1, j }, { i, j + 1 } } });
+					const auto cell = std::uint32_t(i * n + j) * 2;
+					emit({ g.At(i, j), g.At(i + 1, j), g.At(i, j + 1) }, cell);
 					if (i + j + 1 < n)
-						emit({ { { i + 1, j }, { i + 1, j + 1 }, { i, j + 1 } } });
+						emit({ g.At(i + 1, j), g.At(i + 1, j + 1), g.At(i, j + 1) }, cell + 1);
 				}
 		}
 	}
 
-	// Give ids only to points on visible tissue, and keep just the fringe that touches it
+	// Give ids only to points on visible tissue
 	void PlantModel::DropTransparent()
 	{
 		std::vector<std::uint32_t> id(points.size(), None);
@@ -166,9 +170,6 @@ namespace ft
 		for (auto& p : point)
 			p = id[p];
 		points = std::move(tissue);
-		std::erase_if(fringe, [&](const Piece& p) {
-			return std::all_of(p.v.begin(), p.v.end(), [&](auto v) { return point[v] == None; });
-		});
 	}
 
 	void PlantModel::Connect()
@@ -227,6 +228,7 @@ namespace ft
 		if (parts.empty())
 			return;
 		buried.assign(parts.size(), 0);
+		floating.assign(parts.size(), 0);
 		if (std::none_of(parts.begin(), parts.end(), [](const Part& p) { return p.rooted; })) {
 			const auto lowest = std::min_element(points.begin(), points.end(), [](Vec3 a, Vec3 b) { return a.z < b.z; }) - points.begin();
 			parts[part[lowest]].rooted = true;
@@ -255,6 +257,7 @@ namespace ft
 			for (const auto& p : parts)
 				if (p.rooted)
 					join(p);
+		std::vector<std::uint8_t> hanging(parts.size(), 0), carries(parts.size(), 0);
 		while (true) {
 			std::uint32_t pick = None;
 			for (auto l : loose)
@@ -263,6 +266,7 @@ namespace ft
 			if (pick == None)
 				break;
 			const auto& p = parts[part[pick]];
+			floating[part[pick]] = best[pick] > std::max(6.f, settings.detail * 3);
 			auto bridge = [&](std::uint32_t from) {
 				links[from].push_back({ target[pick], best[pick] });
 				links[target[pick]].push_back({ from, best[pick] });
@@ -297,11 +301,13 @@ namespace ft
 			for (auto r : ring)
 				bridge(r);
 			joined[part[pick]] = 1;
-			if (p.card)
-				for (auto m : p.members)
-					hangingLeaf[m] = 1;
+			hanging[part[pick]] = p.card;
+			if (!floating[part[pick]])
+				carries[part[target[pick]]] = 1;
 			join(p);
 		}
+		for (std::uint32_t i = 0; i < points.size(); ++i)  // a card holding up other parts is a stem
+			hangingLeaf[i] = hanging[part[i]] && !carries[part[i]];
 	}
 
 	void PlantModel::Measure()
@@ -406,19 +412,21 @@ namespace ft
 		for (std::uint32_t id = 0; id < sections.size(); ++id)
 			if (const auto from = previous[sections[id].entry]; from != None) {
 				sections[id].parent = std::int32_t(section[from]);
-				if (part[from] != part[sections[id].entry])
-					sections[id].buried = buried[part[sections[id].entry]];
+				if (const auto own = part[sections[id].entry]; part[from] != own) {
+					sections[id].buried = buried[own];
+					sections[id].loose = floating[own];
+				}
 				sections[section[from]].children.push_back(id);
 			}
 		for (auto id = std::int32_t(sections.size()) - 1; id >= 0; --id) {  // children always follow parents
 			auto& s = sections[id];
 			s.reach = std::max(s.reach, s.end);
-			if (s.parent >= 0)
+			if (s.parent >= 0 && !s.loose)
 				sections[s.parent].reach = std::max(sections[s.parent].reach, s.reach);
 			// A crown is the base several shoots share. Contact there must not take them all.
 			if (s.parent < 0 || (settings.kind == Kind::Herbaceous && s.low <= settings.crownHeight))
 				s.crown = std::count_if(s.children.begin(), s.children.end(), [&](auto c) {
-					return (s.leaf || !sections[c].leaf) && sections[c].reach - s.end >= settings.minBranch;
+					return !sections[c].loose && (s.leaf || !sections[c].leaf) && sections[c].reach - s.end >= settings.minBranch;
 				}) > 1;
 		}
 	}
@@ -451,6 +459,10 @@ namespace ft
 		Vec3 tip;
 		std::size_t tips = 0, feet = 0;
 		bend.base = {};
+		float reach = 0;
+		for (std::uint32_t c = top; c < sections.size(); ++c)
+			if (member[c])
+				reach = std::max(reach, sections[c].end);
 		for (std::uint32_t i = 0; i < points.size(); ++i) {
 			if (!member[section[i]])
 				continue;
@@ -459,7 +471,7 @@ namespace ft
 				bend.base = bend.base + points[i];
 				++feet;
 			}
-			if (distance[i] >= sections[top].reach - settings.detail * 2) {
+			if (distance[i] >= reach - settings.detail * 2) {
 				tip = tip + points[i];
 				++tips;
 			}
@@ -569,6 +581,15 @@ namespace ft
 				clipStart[section[i]] = distance[i];
 			}
 		}
+		auto hits = [&](const std::array<Vec3, 3>& w) {
+			return obstacles.HitsSegment(w[0], w[1]) || obstacles.HitsSegment(w[1], w[2]) || obstacles.HitsSegment(w[2], w[0]) || obstacles.Pierces(w[0], w[1], w[2]) || obstacles.Contains(w[0]);
+		};
+		std::vector<std::uint8_t> fringeHit(fringe.size(), 0);
+		for (std::size_t i = 0; i < fringe.size(); ++i) {
+			const auto& v = fringe[i].v;
+			if (hits({ transform.Apply(verts[v[0]].pos), transform.Apply(verts[v[1]].pos), transform.Apply(verts[v[2]].pos) }))
+				any = fringeHit[i] = 1;
+		}
 		auto contact = [&](std::uint32_t outer, float inner) {  // blame the far end, not the stem behind it
 			if (doomed[plant[outer]])
 				return;
@@ -601,12 +622,12 @@ namespace ft
 			if (!clipped[id])
 				continue;
 			auto top = id;
-			while (sections[top].parent >= 0) {
+			while (sections[top].parent >= 0 && !sections[top].loose) {
 				const auto& parent = sections[sections[top].parent];
 				if (settings.kind == Kind::Woody && sections[top].leaf && !parent.leaf)
 					break;  // a leaf comes off at its joint
 				const bool fork = std::any_of(parent.children.begin(), parent.children.end(), [&](auto c) {
-					return c != top && (sections[top].leaf || !sections[c].leaf) && sections[c].reach - parent.end >= settings.minBranch;
+					return c != top && !sections[c].loose && (sections[top].leaf || !sections[c].leaf) && sections[c].reach - parent.end >= settings.minBranch;
 				});
 				const bool own = sections[top].reach - parent.end >= settings.minBranch;
 				if (fork && own && (settings.kind == Kind::Woody || parent.low <= settings.crownHeight))
@@ -615,7 +636,9 @@ namespace ft
 			}
 			// The stub must end before the part that clips
 			const float stub = settings.kind == Kind::Woody ? settings.nubLength + sections[top].buried : 0;
-			cutAt[top] = std::min({ cutAt[top], sections[top].start + stub, clipStart[id] });
+			// A main stem has no joint to go back to, so it is cut just under the contact
+			const bool stem = settings.kind == Kind::Woody && !sections[top].leaf && (sections[top].parent < 0 || sections[top].loose);
+			cutAt[top] = std::min({ cutAt[top], stem ? Far : sections[top].start + stub, clipStart[id] });
 			traced[top] = 1;
 		}
 		for (std::uint32_t id = 0; id < sections.size(); ++id)  // shoots standing on lost crown tissue
@@ -626,10 +649,85 @@ namespace ft
 		std::vector<Bend> bends;
 		std::vector<std::uint32_t> bendOf(sections.size(), None);
 		std::vector<std::uint8_t> settled(sections.size(), 0);
+		// Bend from the base of the shoot. If that fails, bend from further up, then branch by branch.
+		auto solve = [&](auto& self, std::uint32_t top) -> bool {
+			std::vector<std::uint8_t> under(sections.size(), 0), clips(sections.size(), 0);
+			under[top] = 1;
+			for (auto c = top + 1; c < sections.size(); ++c)
+				under[c] = sections[c].parent >= 0 && !sections[c].loose && under[sections[c].parent];
+			for (auto c = std::uint32_t(sections.size()); c-- > top;)
+				if (under[c]) {
+					clips[c] |= clipped[c];
+					if (clips[c] && c != top)
+						clips[sections[c].parent] = 1;
+				}
+			std::vector<std::uint32_t> path{ top }, branches;
+			while (true) {
+				branches.clear();
+				for (auto c : sections[path.back()].children)
+					if (under[c] && clips[c])
+						branches.push_back(c);
+				if (clipped[path.back()] || branches.size() != 1)
+					break;
+				path.push_back(branches[0]);
+			}
+			std::uint32_t last = None;
+			for (int step = 0; step < 4; ++step) {
+				const auto pivot = path[(path.size() - 1) * step / 3];
+				if (pivot == last)
+					continue;
+				last = pivot;
+				std::vector<std::uint8_t> member(sections.size(), 0);
+				member[pivot] = 1;
+				for (auto c = pivot + 1; c < sections.size(); ++c)
+					member[c] = under[c] && member[sections[c].parent];
+				Bend bend;
+				if (!FindBend(pivot, member, transform, obstacles, bend))
+					continue;
+				for (std::uint32_t c = top; c < sections.size(); ++c)
+					if (under[c]) {
+						if (member[c])
+							bendOf[c] = std::uint32_t(bends.size());
+						cutAt[c] = Far;
+						traced[c] = 0;
+						settled[c] = 1;
+					}
+				bends.push_back(bend);
+				return true;
+			}
+			if (clipped[path.back()] || branches.size() < 2)
+				return false;
+			const auto undo = std::tuple(bends, bendOf, cutAt, traced, settled);
+			bool all = true;
+			for (auto c : branches)
+				if (!self(self, c)) {
+					all = false;
+					float contactAt = Far;
+					std::vector<std::uint8_t> inside(sections.size(), 0);
+					inside[c] = 1;
+					for (auto k = c; k < sections.size(); ++k) {
+						inside[k] |= k != c && under[k] && inside[sections[k].parent];
+						if (inside[k] && clipped[k])
+							contactAt = std::min(contactAt, clipStart[k]);
+					}
+					cutAt[c] = std::min(sections[c].start + settings.nubLength + sections[c].buried, contactAt);
+					traced[c] = 1;
+				}
+			if (!all && settings.kind == Kind::Herbaceous) {  // a soft stem is taken to the ground as a whole
+				std::tie(bends, bendOf, cutAt, traced, settled) = undo;
+				return false;
+			}
+			for (std::uint32_t c = top; c < sections.size(); ++c)
+				if (under[c])
+					settled[c] = 1;
+			cutAt[top] = Far;
+			traced[top] = 0;
+			return true;
+		};
 		if (settings.bend)
 			for (std::uint32_t id = 0; id < sections.size(); ++id) {
 				const auto parent = sections[id].parent;
-				if (parent >= 0 && settled[parent]) {
+				if (parent >= 0 && settled[parent] && !(sections[id].loose && bendOf[parent] != None)) {
 					settled[id] = 1;
 					continue;
 				}
@@ -639,20 +737,7 @@ namespace ft
 				const auto from = previous[sections[id].entry];
 				if (from != None && lost[from])
 					continue;  // its base is inside the object
-				std::vector<std::uint8_t> member(sections.size(), 0);
-				member[id] = 1;
-				for (auto c = id + 1; c < sections.size(); ++c)
-					member[c] = sections[c].parent >= 0 && member[sections[c].parent];
-				Bend bend;
-				if (!FindBend(id, member, transform, obstacles, bend))
-					continue;
-				for (std::uint32_t c = id; c < sections.size(); ++c)
-					if (member[c]) {
-						bendOf[c] = std::uint32_t(bends.size());
-						cutAt[c] = Far;
-						traced[c] = 0;
-					}
-				bends.push_back(bend);
+				solve(solve, id);
 			}
 		result.bent = int(bends.size());
 		for (std::uint32_t id = 0; id < sections.size(); ++id) {  // everything past a cut goes with it
@@ -683,13 +768,16 @@ namespace ft
 				if (!stays || bendOf[section[point[v]]] != None)
 					touched[p.source] = 1;
 			}
+		for (std::size_t i = 0; i < fringe.size(); ++i)
+			if (fringeHit[i])
+				touched[fringe[i].source] = 1;
 		if (!survivors) {
 			result.state = Result::State::Removed;
 			return result;
 		}
 
 		auto& out = result.mesh;
-		std::vector<std::uint32_t> remap(verts.size(), None), remapSource(source.vertices.size(), None);
+		std::vector<std::uint32_t> remapSource(source.vertices.size(), None);
 		auto useSource = [&](std::uint32_t v) {
 			if (remapSource[v] == None) {
 				remapSource[v] = std::uint32_t(out.vertices.size());
@@ -701,37 +789,40 @@ namespace ft
 			auto r = verts[v];
 			if (with != None) {
 				const auto& b = bends[with];
-				r.normal = b.Turn(r.normal, b.AngleAt(r.pos));
+				const float a = b.AngleAt(r.pos);
+				r.normal = b.Turn(r.normal, a);
+				r.tangent = b.Turn(r.tangent, a);
+				r.bitangent = b.Turn(r.bitangent, a);
 				r.pos = b.Apply(r.pos);
 				r.color[3] *= settings.bentWind;
 			}
 			return r;
 		};
-		auto use = [&](std::uint32_t v) {
-			if (remap[v] == None) {
-				remap[v] = std::uint32_t(out.vertices.size());
-				out.vertices.push_back(shaped(v, bendOf[section[point[v]]]));
-			}
-			return remap[v];
+		std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> placed;
+		auto useWith = [&](std::uint32_t v, std::uint32_t with) {
+			auto [it, fresh] = placed.try_emplace({ v, with }, std::uint32_t(out.vertices.size()));
+			if (fresh)
+				out.vertices.push_back(shaped(v, with));
+			return it->second;
 		};
-		auto addTriangle = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint8_t card) {
+		auto use = [&](std::uint32_t v) { return useWith(v, bendOf[section[point[v]]]); };
+		auto addTriangle = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint8_t card, std::uint8_t shape) {
 			out.triangles.push_back({ a, b, c });
 			out.alphaTested.push_back(card);
+			out.shape.push_back(shape);
 		};
 		for (std::uint32_t s = 0; s < source.triangles.size(); ++s)  // untouched triangles stay as authored
 			if (!touched[s]) {
 				const auto& t = source.triangles[s];
-				addTriangle(useSource(t[0]), useSource(t[1]), useSource(t[2]), source.alphaTested[s]);
+				addTriangle(useSource(t[0]), useSource(t[1]), useSource(t[2]), source.alphaTested[s], source.shape[s]);
 			}
 
 		// Cut points keyed by welded edge so the rim chains across UV seams
 		using Key = std::pair<std::uint32_t, std::uint32_t>;
 		std::map<Key, Key> rim;
-		std::map<Key, Vertex> rimVertex;
-		for (const auto& p : pieces) {
-			if (!touched[p.source])
-				continue;
-			const auto card = source.alphaTested[p.source];
+		std::map<Key, std::pair<Vertex, std::uint8_t>> rimVertex;
+		auto emitPiece = [&](const Piece& p) {
+			const auto card = source.alphaTested[p.source], shape = source.shape[p.source];
 			std::array<float, 3> k;
 			int kept = 0;
 			bool hard = false;
@@ -741,11 +832,11 @@ namespace ft
 				hard |= k[i] == -Far;
 			}
 			if (kept == 3) {
-				addTriangle(use(p.v[0]), use(p.v[1]), use(p.v[2]), card);
-				continue;
+				addTriangle(use(p.v[0]), use(p.v[1]), use(p.v[2]), card, shape);
+				return;
 			}
 			if (kept == 0 || hard)
-				continue;
+				return;
 			std::array<std::uint32_t, 4> poly;
 			int count = 0;
 			Key leave{}, enter{};
@@ -762,47 +853,123 @@ namespace ft
 				const Key key = std::minmax(point[p.v[i]], point[p.v[j]]);
 				poly[count++] = std::uint32_t(out.vertices.size());
 				out.vertices.push_back(v);
-				rimVertex.try_emplace(key, v);
+				rimVertex.try_emplace(key, v, shape);
 				(k[i] > 0 ? leave : enter) = key;
 			}
-			addTriangle(poly[0], poly[1], poly[2], card);
+			addTriangle(poly[0], poly[1], poly[2], card, shape);
 			if (count == 4)
-				addTriangle(poly[0], poly[2], poly[3], card);
+				addTriangle(poly[0], poly[2], poly[3], card, shape);
 			if (!card)
 				rim[enter] = leave;
-		}
+		};
 
-		std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> soft;
-		for (const auto& p : fringe) {  // soft edges of the blades that stay; they follow the blade they border
+		// What happens to each piece: gone, partly cut, or kept with one shape (0 = as is, n = bend n-1)
+		constexpr std::int32_t Empty = -3, Partial = -2, Gone = -1;
+		std::vector<std::vector<std::pair<std::uint32_t, std::int32_t>>> onSource(source.triangles.size());  // index, fringe after pieces
+		auto shapeOf = [&](std::uint32_t v) { return std::int32_t(bendOf[section[point[v]]] + 1); };
+		std::vector<std::int32_t> verdict(pieces.size() + fringe.size(), Gone);
+		for (std::uint32_t i = 0; i < pieces.size(); ++i) {
+			const auto& p = pieces[i];
 			if (!touched[p.source])
 				continue;
-			std::uint32_t with = None;
+			int whole = 0, gone = 0;
+			for (auto v : p.v) {
+				const float k = keep(point[v]);
+				whole += k == Far;
+				gone += k <= 0;
+			}
+			verdict[i] = gone == 3 ? Gone : whole == 3 && shapeOf(p.v[0]) == shapeOf(p.v[1]) && shapeOf(p.v[0]) == shapeOf(p.v[2]) ? shapeOf(p.v[0]) : Partial;
+			onSource[p.source].push_back({ p.cell, std::int32_t(i) });
+		}
+		for (std::uint32_t i = 0; i < fringe.size(); ++i) {  // blade edges follow the blade they border
+			const auto& p = fringe[i];
+			if (!touched[p.source])
+				continue;
+			std::int32_t with = Empty;
 			bool stays = true;
 			for (auto v : p.v)
 				if (point[v] != None) {
 					stays &= keep(point[v]) > 0;
-					if (with == None)
-						with = bendOf[section[point[v]]];
+					if (with == Empty)
+						with = shapeOf(v);
 				}
-			if (!stays)
+			const auto bent = with > 0 ? std::uint32_t(with - 1) : None;
+			if (!stays || (bent == None ? bool(fringeHit[i]) : hits({ transform.Apply(shaped(p.v[0], bent).pos), transform.Apply(shaped(p.v[1], bent).pos), transform.Apply(shaped(p.v[2], bent).pos) })))
+				with = Gone;
+			verdict[pieces.size() + i] = with;
+			onSource[p.source].push_back({ p.cell, std::int32_t(pieces.size() + i) });
+		}
+
+		// Rebuild each touched triangle from the largest pieces that share one verdict,
+		// splitting further only where a bend needs it to stay smooth and clear
+		constexpr float Smooth = 0.15f;
+		std::vector<std::int32_t> cells;
+		for (std::uint32_t s = 0; s < source.triangles.size(); ++s) {
+			if (!touched[s])
 				continue;
-			std::array<Vec3, 3> w;
-			for (int i = 0; i < 3; ++i)
-				w[i] = transform.Apply(shaped(p.v[i], with).pos);
-			if (obstacles.HitsSegment(w[0], w[1]) || obstacles.HitsSegment(w[1], w[2]) || obstacles.HitsSegment(w[2], w[0]) || obstacles.Pierces(w[0], w[1], w[2]) || obstacles.Contains(w[0]))
-				continue;
-			std::array<std::uint32_t, 3> t;
-			for (int i = 0; i < 3; ++i) {
-				if (point[p.v[i]] != None) {
-					t[i] = use(p.v[i]);
-					continue;
+			const auto grid = grids[s];
+			const int n = grid.n;
+			cells.assign(std::size_t(n) * n * 2, -1);
+			for (auto [cell, item] : onSource[s])
+				cells[cell] = item;
+			auto build = [&](auto& self, int i, int j, int size, bool inverted) -> void {
+				std::int32_t common = Empty;
+				bool same = true;
+				auto look = [&](int x, int y, int flip) {
+					const auto item = cells[std::size_t(x * n + y) * 2 + flip];
+					const auto v = item < 0 ? Empty : verdict[item];
+					if (v == Empty)
+						return;
+					same &= common == Empty || common == v;
+					common = v;
+				};
+				for (int x = 0; x < size && same; ++x)
+					for (int y = 0; y < size && same; ++y) {
+						const int d = x + y;
+						if (inverted ? d >= size : d < size)
+							look(i + x, j + y, 0);
+						if (inverted ? d >= size - 1 : d < size - 1)
+							look(i + x, j + y, 1);
+					}
+				if (same && (common == Empty || common == Gone))
+					return;
+				if (size == 1 && common == Partial) {
+					emitPiece(pieces[cells[std::size_t(i * n + j) * 2 + inverted]]);
+					return;
 				}
-				auto [it, fresh] = soft.try_emplace({ p.v[i], with }, std::uint32_t(out.vertices.size()));
-				if (fresh)
-					out.vertices.push_back(shaped(p.v[i], with));
-				t[i] = it->second;
-			}
-			addTriangle(t[0], t[1], t[2], 1);
+				if (same && common >= 0) {
+					const auto with = common ? std::uint32_t(common - 1) : None;
+					std::array<std::uint32_t, 3> v = inverted ? std::array{ grid.At(i + size, j), grid.At(i + size, j + size), grid.At(i, j + size) } : std::array{ grid.At(i, j), grid.At(i + size, j), grid.At(i, j + size) };
+					bool fine = true;
+					if (common && size > 1) {
+						std::array<Vec3, 3> w;
+						for (int k = 0; k < 3; ++k) {
+							const auto &a = verts[v[k]].pos, &b = verts[v[(k + 1) % 3]].pos;
+							const auto pa = bends[with].Apply(a), pb = bends[with].Apply(b);
+							fine &= Length(bends[with].Apply((a + b) * 0.5f) - (pa + pb) * 0.5f) <= Smooth;
+							w[k] = transform.Apply(pa);
+						}
+						fine = fine && !hits(w);
+					}
+					if (fine) {
+						addTriangle(useWith(v[0], with), useWith(v[1], with), useWith(v[2], with), source.alphaTested[s], source.shape[s]);
+						return;
+					}
+				}
+				const int half = size / 2;
+				if (inverted) {
+					self(self, i + half, j + half, half, false);
+					self(self, i + half, j, half, true);
+					self(self, i + half, j + half, half, true);
+					self(self, i, j + half, half, true);
+				} else {
+					self(self, i, j, half, false);
+					self(self, i + half, j, half, false);
+					self(self, i, j + half, half, false);
+					self(self, i, j, half, true);
+				}
+			};
+			build(build, 0, 0, n, false);
 		}
 
 		while (!rim.empty()) {  // close cut branches; open sheets have no loop to close
@@ -819,28 +986,45 @@ namespace ft
 			}
 			if (at != start || loop.size() < 3)
 				continue;
-			Vertex centre = rimVertex[loop[0]];
+			Vertex centre = rimVertex.at(loop[0]).first;
+			const auto shape = rimVertex.at(loop[0]).second;
 			Vec3 sum;
 			for (const auto& q : loop)
-				sum = sum + rimVertex[q].pos;
+				sum = sum + rimVertex.at(q).first.pos;
 			centre.pos = sum * (1.f / loop.size());
 			Vec3 facing;
 			for (std::size_t i = 0; i < loop.size(); ++i)
-				facing = facing + Cross(rimVertex[loop[i]].pos - centre.pos, rimVertex[loop[(i + 1) % loop.size()]].pos - centre.pos);
+				facing = facing + Cross(rimVertex.at(loop[i]).first.pos - centre.pos, rimVertex.at(loop[(i + 1) % loop.size()]).first.pos - centre.pos);
 			if (const float l = Length(facing); l > 1e-9f)
 				facing = facing * (1 / l);
 			centre.normal = facing;
 			const auto base = std::uint32_t(out.vertices.size());
 			out.vertices.push_back(centre);
 			for (const auto& q : loop) {
-				auto v = rimVertex[q];
+				auto v = rimVertex.at(q).first;
 				v.normal = facing;
 				out.vertices.push_back(v);
 			}
 			for (std::uint32_t i = 0; i < loop.size(); ++i)
-				addTriangle(base, base + 1 + i, base + 1 + (i + 1) % std::uint32_t(loop.size()), 0);
+				addTriangle(base, base + 1 + i, base + 1 + (i + 1) % std::uint32_t(loop.size()), 0, shape);
 			++result.nubs;
 		}
+		// Share identical vertices between neighbouring triangles
+		std::map<std::array<std::int32_t, 9>, std::uint32_t> known;
+		std::vector<std::uint32_t> to(out.vertices.size());
+		std::vector<Vertex> merged;
+		for (std::size_t i = 0; i < out.vertices.size(); ++i) {
+			const auto& v = out.vertices[i];
+			auto q = [](float x, float scale) { return std::int32_t(std::lround(x * scale)); };
+			const auto [it, fresh] = known.try_emplace({ q(v.pos.x, 200), q(v.pos.y, 200), q(v.pos.z, 200), q(v.normal.x, 50), q(v.normal.y, 50), q(v.normal.z, 50), q(v.u, 4096), q(v.v, 4096), q(v.color[3], 100) }, std::uint32_t(merged.size()));
+			if (fresh)
+				merged.push_back(v);
+			to[i] = it->second;
+		}
+		for (auto& t : out.triangles)
+			for (auto& v : t)
+				v = to[v];
+		out.vertices = std::move(merged);
 		result.state = out.triangles.empty() ? Result::State::Removed : Result::State::Changed;
 		return result;
 	}

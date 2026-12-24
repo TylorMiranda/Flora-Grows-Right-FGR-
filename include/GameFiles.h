@@ -11,9 +11,18 @@ namespace ft
 		std::string texture;  // diffuse path as written in the mesh
 		std::uint8_t threshold{ 128 };
 		Mesh mesh;            // in the plant's own space
+		std::uint32_t block{};
+		std::array<float, 4> uv{ 0, 0, 1, 1 };  // material offset and scale
+		Transform place;      // shape space to plant space
 	};
+
+	// All shapes of a plant as one mesh; Mesh::shape says which shape each triangle belongs to.
+	Mesh Combine(const std::vector<Shape>& shapes);
 
 	// Throws std::runtime_error with a readable reason when a file cannot be used.
 	std::vector<Shape> ReadNif(const std::filesystem::path& file);
-	AlphaMap ReadAlpha(const std::filesystem::path& file, std::uint8_t threshold, int maxSize = 512);
+	// Copies a mesh file, replacing the geometry of the shapes that ReadNif returned for it.
+	// Materials, collision and everything else are kept byte for byte.
+	void WriteNif(const std::filesystem::path& from, const std::filesystem::path& to, const std::vector<Shape>& shapes, const Mesh& mesh);
+	AlphaMap ReadAlpha(const std::filesystem::path& file, std::uint8_t threshold, int maxSize = 2048);
 }

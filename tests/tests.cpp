@@ -12,6 +12,7 @@ static float Area(const Mesh& m){float a=0;for(auto&t:m.triangles)a+=Length(Cros
 static float Height(const Mesh& m,const AlphaMap& a,float x0,float x1){ // tallest visible point
 	float h=0; for(auto&t:m.triangles){auto&p=m.vertices[t[0]];auto&q=m.vertices[t[1]];auto&r=m.vertices[t[2]]; for(int i=0;i<=60;++i)for(int j=0;i+j<=60;++j){float f=i/60.f,g=j/60.f,e=1-f-g;
 		auto w=p.pos*e+q.pos*f+r.pos*g; float u=p.u*e+q.u*f+r.u*g,v=p.v*e+q.v*f+r.v*g; if(w.x>=x0&&w.x<=x1&&a.texels[std::min(255,int(v*256))*256+std::min(255,int(u*256))]>=128)h=std::max(h,w.z);}} return h;}
+static float WoodArea(const Mesh& m){float a=0;for(size_t k=0;k<m.triangles.size();++k)if(!m.alphaTested[k]){auto&t=m.triangles[k];a+=Length(Cross(m.vertices[t[1]].pos-m.vertices[t[0]].pos,m.vertices[t[2]].pos-m.vertices[t[0]].pos))/2;}return a;}
 int main(){
 	auto blades=BladeTexture(); auto leaf=LeafTexture();
 	Settings hs; hs.bend=false; Settings ws; ws.kind=Kind::Woody; ws.bend=false; Settings hb; Settings wb; wb.kind=Kind::Woody; wb.maxBend=70;
@@ -51,7 +52,7 @@ int main(){
 	std::mt19937 g(1); std::uniform_real_distribution<float> U(-1,1); int trimmed=0,removed=0,none=0,dirty=0,badcap=0;
 	for(int i=0;i<600;++i){ float a=U(g)*3.14f; Transform t; t.rot={Vec3{std::cos(a),-std::sin(a),0},Vec3{std::sin(a),std::cos(a),0},Vec3{0,0,1}}; t.move={U(g)*60,U(g)*60,0}; t.scale=1+U(g)*0.3f;
 		auto o=Make(Box({-20+U(g)*8,-15+U(g)*8,-9},{20+U(g)*8,15+U(g)*8,30+U(g)*25})); bool h=i%2; auto r=(h?tuft:shrub).Trim(t,o);
-		if(r.state==Result::State::Untouched)++none; else if(r.state==Result::State::Removed)++removed; else {++trimmed; if(!Clean(r.mesh,h?blades:leaf,o,t)){++dirty; Settings s;PlantModel ag(r.mesh,h?blades:leaf,s);auto q=ag.Trim(t,o);std::printf("  dirty i=%d sec %d->%d nubs %d\n",i,r.sectionsRemoved,q.sectionsRemoved,r.nubs);} if(!h&&r.sectionsRemoved&&!r.nubs)++badcap;} }
+		if(r.state==Result::State::Untouched)++none; else if(r.state==Result::State::Removed)++removed; else {++trimmed; if(!Clean(r.mesh,h?blades:leaf,o,t)){++dirty; Settings s;PlantModel ag(r.mesh,h?blades:leaf,s);auto q=ag.Trim(t,o);std::printf("  dirty i=%d sec %d->%d nubs %d\n",i,r.sectionsRemoved,q.sectionsRemoved,r.nubs);} if(!h&&!r.nubs&&WoodArea(r.mesh)<WoodArea(Shrub())-1)++badcap;} }
 	std::printf("random: %d trimmed, %d removed, %d untouched, %d still clipping, %d shrubs without a nub\n",trimmed,removed,none,dirty,badcap); CHECK(dirty==0); CHECK(badcap==0);
 	{ Obstacles o; for(int i=0;i<200;++i){auto b=Box({U(g)*2000,U(g)*2000,-9},{0,0,0});auto p=b.v[0];b=Box(p,p+Vec3{60,40,50});o.Add(b.v,b.t,true);} o.Build();
 		auto t0=std::chrono::steady_clock::now(); int n=0,c=0; for(;n<20000;++n){Transform t;t.move={U(g)*2048,U(g)*2048,0};c+=tuft.Trim(t,o).state!=Result::State::Untouched;}
