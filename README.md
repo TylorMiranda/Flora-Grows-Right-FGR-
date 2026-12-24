@@ -2,8 +2,9 @@
 
 Flora doesn't clip. It grows around objects like it should.
 
-FGR is planned as a standalone tool you run after DynDOLOD. This repo currently holds
-the tested geometry engine. **It does not read or write Skyrim files yet.**
+FGR is planned as a standalone tool you run before generating LOD. This repo currently holds
+the tested geometry engine and readers for SE meshes and textures.
+**It does not write any Skyrim files yet.**
 
 ![Before and after, on test plants](docs/before-after.png)
 
@@ -19,17 +20,23 @@ Trees and terrain are never treated as something to fix or avoid.
 
 ## Planned order
 
-Grass cache, then TexGen, then DynDOLOD, then FGR.
+Grass cache, then FGR, then 3D TreeLODGen, TexGen and DynDOLOD, so distant flora is
+built from the corrected plants.
 
 ## Build and test
 
     cmake -S . -B build && cmake --build build && ./build/tests
 
-C++20, no dependencies.
+C++20. Texture decoding uses the bundled [bcdec](https://github.com/iOrange/bcdec) (its license is at the end of `external/bcdec.h`).
+
+## Known problems on real meshes
+
+- Bent plants gain too many triangles (one grass went from 162 to 4,700)
+- Plants made of loose pieces can bend as one, moving parts that were clear (raspberry vine)
 
 ## Still to build
 
-- Read plugins, BSA archives, NIF meshes and texture alpha from the active load order
+- Read plugins and BSA archives from the active load order
 - Place the bent shrubs through an output plugin and meshes
 - Read and rewrite the grass cache, and get the bent grass drawn by the game's grass shader
 - Handle Base Object Swapper and Seasons of Skyrim, which change flora while the game runs
