@@ -21,10 +21,11 @@ bent plants as game meshes. **It cannot process a load order yet, so there is no
    to the joint, a main stem just under the contact. If only a stump would be left, the whole
    plant is removed.
 
-No clipping is the hard rule: plant to object, plant to ground, and plant to plant. Plants are
-settled one after another, and each has to avoid the ones already placed. A final pass removes
-any visible sliver that still touches something. Leaves that touched their own plant in the
-original mesh are left as the artist made them.
+No clipping is the hard rule: plant to object, plant to ground, and plant to plant. Where two
+plants meet, both give way: the newcomer grows as if the other had leaned aside, then the other
+grows around it. If that would cost more leaf than one plant yielding alone, only one yields. A
+final pass removes any visible sliver that still touches something. Leaves that touched their
+own plant in the original mesh are left as the artist made them.
 
 Each plant is stood on the ground under its own base, so nothing is buried or floating on a
 slope.
@@ -59,6 +60,12 @@ What changes is where they can go: movement into a face becomes movement along i
 - `shaders/FloraGrowsRight.hlsli` applies that after wind and collision. `PatchGrassShader`
   adds it to the installed `RunGrass.hlsl` of Community Shaders or Open Shaders, and stops if
   the shader looks unfamiliar.
+- Plants press on each other and move together. A vertex near another plant stores that plant's
+  root, its wind weight there, and how close it is. The shader works out how both plants would
+  move and shares the result: half each where they touch, fading out over 32 units. So a plant
+  nobody walked into still moves when its neighbour is pushed against it. Several plants in a
+  row pass a push on only one plant at a time, to the closest neighbour.
+- Shrubs placed as statics stand still in the game, so grass slides along them instead.
 - Grass the tool did not touch is only kept above the ground it stands on.
 
 ENB's grass shader is closed, so there the plants move freely and can sway into things.
@@ -70,24 +77,27 @@ built from the corrected plants.
 
 ## Tested on real assets
 
-100 scenes: 32 plant meshes (Freak's Floral Fields, DrJacopo's libraries), 36 rocks, cliffs,
-houses and props, and landscape from Dawnguard and Hearthfire. 1,022 plants, packed far tighter
+96 scenes: 32 plant meshes (Freak's Floral Fields, DrJacopo's libraries), 36 rocks, cliffs,
+houses and props, and landscape from Dawnguard and Hearthfire. 1,013 plants, packed far tighter
 than the game places them. A separate checker compared before and after:
 
 | At rest | Before | After |
 |---|---|---|
-| Plant touching object | 33,415 | 0 |
-| Plant touching plant | 27,747 | 0 |
-| Sample points inside an object | 140,592 | 4 |
+| Plant touching object | 32,838 | 0 |
+| Plant touching plant | 26,856 | 0 |
+| Sample points inside an object | 136,504 | 3 |
 | Sample points in the ground | 36,576 | 7 |
 
-| Pushed by wind or a character | Moving freely | Sliding |
+| Moved by wind or by someone walking through | Moving freely | With FGR |
 |---|---|---|
-| Plant touching object | 6,160 | 392 |
-| Sample points in the ground | 32,639 | 56 |
+| Plant touching plant | 2,941 | 342 |
+| Plant touching object | 2,149 | 81 |
+| Sample points in the ground | 2,568 | 58 |
 
-Half the leaf area was lost in these scenes. 175 plants were removed whole: 112 had their base
-in an object, 63 had no room to bend. Movement was simulated, not seen in game.
+48% of the leaf area was lost in these scenes. 159 plants were removed whole: 108 had their base
+in an object, 51 had no room to bend. Movement was simulated, not seen in game.
+
+Dense scenes are slow: a median of 75 seconds for about 11 plants, on one thread.
 
 ## Build and test
 
