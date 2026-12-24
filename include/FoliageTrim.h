@@ -47,6 +47,10 @@ namespace ft
 		std::vector<std::uint8_t> texels;
 		std::uint8_t threshold{ 128 };
 		bool Opaque(float u, float v) const;
+		// Whether any visible texel lies in a triangle of texture space. Exact, so nothing slips through.
+		bool Touches(const std::array<std::array<float, 2>, 3>& uv) const;
+		void Index();                      // optional: makes Touches much faster
+		std::vector<std::uint32_t> below{};  // running count of visible texels, made by Index
 	};
 
 	enum class Kind { Herbaceous, Woody };
@@ -83,12 +87,17 @@ namespace ft
 		// closed: watertight, so tissue fully inside it also counts as clipping
 		void Add(const std::vector<Vec3>& vertices, const std::vector<std::array<std::uint32_t, 3>>& triangles, bool closed);
 		void Build();
+		// Other plants, laid over the world below. They must not be crossed either, but
+		// growing among them or beneath them is fine, so they never count as rock.
+		Obstacles() = default;
+		Obstacles(const Obstacles& world, const std::vector<std::array<Vec3, 3>>& flora);
+		const Obstacles& Solid() const { return world ? *world : *this; }
 		// One landscape tile (an exterior cell): 33 x 33 heights, rows going north, 128 units apart.
 		// Add the neighbouring tiles too, so plants near a border see the ground across it.
 		static constexpr int TilePoints = 33;
 		static constexpr float TileSize = 4096;
 		void AddLand(int cellX, int cellY, std::vector<float> heights);
-		bool HasLand() const { return !land.empty(); }
+		bool HasLand() const { return !Solid().land.empty(); }
 		bool Ground(float x, float y, float& height, Vec3& normal) const;
 		bool Overlaps(Vec3 low, Vec3 high) const;
 		bool HitsSegment(Vec3 a, Vec3 b) const;
@@ -108,6 +117,7 @@ namespace ft
 		std::vector<Tri> tris;
 		std::vector<Node> nodes;
 		std::vector<Object> objects;
+		const Obstacles* world{};
 		std::map<std::pair<int, int>, std::vector<float>> land;
 	};
 
@@ -121,6 +131,8 @@ namespace ft
 		int sectionsRemoved{};  // stems, blades or branches
 		int leavesRemoved{};    // leaves and twigs that had no room
 		int nubs{};
+		int slivers{};          // bits removed by the final scrub
+		int reseated{};         // plants moved up or down onto the ground
 	};
 
 	class PlantModel
@@ -128,7 +140,17 @@ namespace ft
 	public:
 		PlantModel(Mesh source, const AlphaMap& alpha, const Settings& settings) : PlantModel(std::move(source), std::vector{ alpha }, settings) {}
 		PlantModel(Mesh source, const std::vector<AlphaMap>& alphas, const Settings& settings);  // one map per shape
-		Result Trim(const Transform& transform, const Obstacles& obstacles) const;
+		static constexpr std::uint32_t All = 0xFFFFFFFF;
+		// only: handle a single plant of the mesh and leave the others out of the result.
+		// rebuild: return its mesh even when nothing had to change.
+		Result Trim(const Transform& transform, const Obstacles& obstacles, std::uint32_t only = All, bool rebuild = false) const;
+		// Everything visible of a mesh, as small triangles in world space
+		std::vector<std::array<Vec3, 3>> Visible(const Mesh& mesh, const Transform& transform) const;
+		std::pair<Vec3, Vec3> Bounds(const Transform& transform) const;
+		// Last resort: takes out any visible sliver that still touches something
+		int Scrub(Mesh& mesh, const Transform& transform, const Obstacles& obstacles) const;
+		std::pair<Vec3, Vec3> PlantBounds(std::uint32_t plant, const Transform& transform) const;
+		Vec3 Foot(std::uint32_t plant) const;  // where a plant of this mesh meets the ground
 		std::uint32_t PlantCount() const { return plantCount; }
 		std::size_t PieceCount() const { return pieces.size(); }
 
@@ -172,6 +194,7 @@ namespace ft
 
 		Settings settings;
 		Mesh source;
+		std::vector<AlphaMap> alphas;
 		std::vector<Vertex> verts;               // render vertices of the pieces
 		std::vector<std::uint32_t> point;        // render vertex -> welded point
 		std::vector<Vec3> points;
@@ -192,5 +215,29 @@ namespace ft
 		std::vector<std::uint32_t> onward;       // per point: the section it leads into
 		std::vector<Section> sections;
 		Vec3 low, high;
+
+		// Tissue of one plant meeting itself. Leaves touch their stems in the original mesh;
+		// what counts is contact that bending would add.
+		using Meeting = std::pair<std::uint32_t, std::uint32_t>;
+		std::vector<Meeting> Meetings(const std::vector<Vec3>& placed, const std::vector<std::uint8_t>* member) const;
+		std::vector<Vec3> feet, lowest, highest; // by plant
+		std::vector<Meeting> native;             // section pairs that meet in the original
+	};
+
+	// Settles plants one after another so that none crosses an object, the ground, or a plant
+	// placed before it. Add the plants that should keep their shape first (shrubs, then grass).
+	class Field
+	{
+	public:
+		explicit Field(const Obstacles& a_world) : world(a_world) {}
+		Result Place(const PlantModel& model, const Transform& transform);
+
+	private:
+		static constexpr float Tile = 48;
+		std::vector<std::array<Vec3, 3>> Near(Vec3 low, Vec3 high) const;
+		void Settle(const std::vector<std::array<Vec3, 3>>& tissue);
+		const Obstacles& world;
+		std::vector<std::array<Vec3, 3>> settled;
+		std::map<std::pair<int, int>, std::vector<std::uint32_t>> tiles;
 	};
 }

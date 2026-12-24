@@ -78,6 +78,13 @@ int main(){
 		Transform t; t.move={-8,40,0}; auto r=sb.Trim(t,hill); int before=Visible(Shrub(),leaf,[&](Vec3 p){auto w=t.Apply(p);return p.z>6&&hill.Ground(w.x,w.y,hh,nn)&&w.z<hh-0.6f;}); int in=Visible(r.mesh,leaf,[&](Vec3 p){auto w=t.Apply(p);return p.z>6&&hill.Ground(w.x,w.y,hh,nn)&&w.z<hh-0.6f;});
 		std::printf("slope over a tile border: %d bent, %d cut, %d leaves, visible spots in the ground %d -> %d\n",r.bent,r.sectionsRemoved,r.leavesRemoved,before,in); CHECK(before>50); CHECK(r.state==Result::State::Changed); CHECK(r.bent>0); CHECK(in==0);
 		t.move={0,0,-300}; CHECK(sb.Trim(t,flat).state==Result::State::Removed); }
+	{ // plants packed together on a slope with a rock: nothing may cross anything
+		Obstacles o; auto b=Box({-40,-30,-20},{30,40,40}); o.Add(b.v,b.t,true); for(int cx=-1;cx<=0;++cx)for(int cy=-1;cy<=0;++cy){std::vector<float> h;for(int j=0;j<33;++j)for(int i=0;i<33;++i)h.push_back(std::max(0.f,cy*4096+j*128.f)*0.5f);o.AddLand(cx,cy,h);} o.Build();
+		PlantModel tb(Tuft(),blades,hb), sb(Shrub(),leaf,wb); Field f(o); g.seed(3); struct One{std::vector<std::array<Vec3,3>> before,after;}; std::vector<One> all;
+		for(int i=0;i<34;++i){ const auto& p=i<8?sb:tb; Mesh m=i<8?Shrub():Tuft(); m.shape.assign(m.triangles.size(),0); Transform t; t.move={U(g)*130,U(g)*130,0}; float h; Vec3 n; o.Ground(t.move.x,t.move.y,h,n); t.move.z=h; auto r=f.Place(p,t);
+			all.push_back({p.Visible(m,t),r.state==Result::State::Removed?std::vector<std::array<Vec3,3>>{}:p.Visible(r.state==Result::State::Untouched?m:r.mesh,t)}); }
+		auto count=[&](bool after){ int n=0; for(size_t i=0;i<all.size();++i){ Obstacles rest(o,after?all[i].after:all[i].before); for(size_t j=0;j<i;++j) for(auto& q:after?all[j].after:all[j].before){ bool hit=false; for(int k=0;k<3;++k)hit|=rest.HitsSegment(q[k],q[(k+1)%3])||o.Contains(q[k]); n+=hit||rest.Pierces(q[0],q[1],q[2]); } } return n; };
+		int before=count(false),after=count(true); size_t kept=0,had=0; for(auto& x:all){kept+=x.after.size();had+=x.before.size();} std::printf("packed plants: touching pieces %d -> %d\n",before,after); CHECK(before>100); CHECK(after==0); CHECK(kept*4>had); }
 	{ // bend first, cut only what cannot bend
 		PlantModel tb(Tuft(),blades,hb), sb(Shrub(),leaf,wb); int bent=0,cut=0,gone=0,dirt=0,shrubs=0,grass=0; g.seed(1);
 		for(int i=0;i<600;++i){ float a=U(g)*3.14f; Transform t; t.rot={Vec3{std::cos(a),-std::sin(a),0},Vec3{std::sin(a),std::cos(a),0},Vec3{0,0,1}}; t.move={U(g)*60,U(g)*60,0}; t.scale=1+U(g)*0.3f;

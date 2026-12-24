@@ -21,6 +21,14 @@ bent plants as game meshes. **It cannot process a load order yet, so there is no
    to the joint, a main stem just under the contact. If only a stump would be left, the whole
    plant is removed.
 
+No clipping is the hard rule: plant to object, plant to ground, and plant to plant. Plants are
+settled one after another, and each has to avoid the ones already placed. A final pass removes
+any visible sliver that still touches something. Leaves that touched their own plant in the
+original mesh are left as the artist made them.
+
+Each plant is stood on the ground under its own base, so nothing is buried or floating on a
+slope.
+
 The landscape counts as solid too, across tile borders. Only the part of a plant that is
 naturally rooted in the ground may be in it. A plant that is entirely underground is removed.
 

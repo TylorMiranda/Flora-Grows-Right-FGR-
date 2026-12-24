@@ -47,6 +47,15 @@ namespace ft
 		objects.push_back(object);
 	}
 
+	Obstacles::Obstacles(const Obstacles& a_world, const std::vector<std::array<Vec3, 3>>& flora) :
+		world(&a_world.Solid())
+	{
+		tris.reserve(flora.size());
+		for (const auto& t : flora)
+			tris.push_back({ t[0], t[1], t[2], 0 });
+		Build();
+	}
+
 	void Obstacles::Build()
 	{
 		nodes.clear();
@@ -103,6 +112,8 @@ namespace ft
 
 	bool Obstacles::Overlaps(Vec3 low, Vec3 high) const
 	{
+		if (world && world->Overlaps(low, high))
+			return true;
 		for (const auto& o : objects)
 			if (o.closed && Touch(low, high, o.low, o.high))
 				return true;
@@ -115,6 +126,8 @@ namespace ft
 
 	bool Obstacles::HitsSegment(Vec3 a, Vec3 b) const
 	{
+		if (world && world->HitsSegment(a, b))
+			return true;
 		bool found = false;
 		Walk(Min(a, b), Max(a, b), [&](const Tri& t) { return found = Hit(a, b, t.a, t.b, t.c); });
 		return found;
@@ -122,6 +135,8 @@ namespace ft
 
 	bool Obstacles::Pierces(Vec3 a, Vec3 b, Vec3 c) const
 	{
+		if (world && world->Pierces(a, b, c))
+			return true;
 		bool found = false;
 		Walk(Min(a, Min(b, c)), Max(a, Max(b, c)), [&](const Tri& t) {
 			return found = Hit(t.a, t.b, a, b, c) || Hit(t.b, t.c, a, b, c) || Hit(t.c, t.a, a, b, c);
@@ -133,6 +148,8 @@ namespace ft
 	{
 		float best = 2;
 		const Vec3 d = b - a;
+		if (world && world->Cast(a, b, at, normal))
+			best = Length(at - a) / std::max(1e-9f, Length(d));
 		Walk(Min(a, b), Max(a, b), [&](const Tri& t) {
 			if (Hit(a, b, t.a, t.b, t.c)) {
 				const Vec3 n = Cross(t.b - t.a, t.c - t.a);
@@ -144,7 +161,8 @@ namespace ft
 			}
 			return false;
 		});
-		at = a + d * best;
+		if (best <= 1)
+			at = a + d * best;
 		return best <= 1;
 	}
 
@@ -174,15 +192,34 @@ namespace ft
 	bool Obstacles::Nearest(Vec3 p, float reach, Vec3& at, Vec3& normal) const
 	{
 		float best = reach;
-		const Vec3 r{ reach, reach, reach };
-		Walk(p - r, p + r, [&](const Tri& t) {
-			const Vec3 q = Closest(p, t.a, t.b, t.c);
-			if (const float l = Length(p - q); l < best) {
-				best = l;
-				at = q;
+		if (world && world->Nearest(p, reach, at, normal))
+			best = Length(p - at);
+		auto gap = [&](const Node& n) {
+			const Vec3 d{ std::max({ n.low.x - p.x, p.x - n.high.x, 0.f }), std::max({ n.low.y - p.y, p.y - n.high.y, 0.f }), std::max({ n.low.z - p.z, p.z - n.high.z, 0.f }) };
+			return Length(d);
+		};
+		std::uint32_t stack[64], depth = 0;
+		if (!nodes.empty())
+			stack[depth++] = 0;
+		while (depth) {
+			const auto id = stack[--depth];
+			const auto& n = nodes[id];
+			if (gap(n) >= best)
+				continue;
+			if (!n.count) {
+				const bool leftFirst = gap(nodes[id + 1]) < gap(nodes[n.right]);
+				stack[depth++] = leftFirst ? n.right : id + 1;
+				stack[depth++] = leftFirst ? id + 1 : n.right;
+				continue;
 			}
-			return false;
-		});
+			for (auto k = n.first; k < n.first + n.count; ++k) {
+				const Vec3 q = Closest(p, tris[k].a, tris[k].b, tris[k].c);
+				if (const float l = Length(p - q); l < best) {
+					best = l;
+					at = q;
+				}
+			}
+		}
 		if (best >= reach)
 			return false;
 		normal = best > 1e-5f ? (p - at) * (1 / best) : Vec3{ 0, 0, 1 };
@@ -199,8 +236,9 @@ namespace ft
 	bool Obstacles::Ground(float x, float y, float& height, Vec3& normal) const
 	{
 		const int cx = int(std::floor(x / TileSize)), cy = int(std::floor(y / TileSize));
-		const auto it = land.find({ cx, cy });
-		if (it == land.end())
+		const auto& tiles = Solid().land;
+		const auto it = tiles.find({ cx, cy });
+		if (it == tiles.end())
 			return false;
 		constexpr float Step = TileSize / (TilePoints - 1);
 		const float gx = (x - cx * TileSize) / Step, gy = (y - cy * TileSize) / Step;
@@ -219,6 +257,8 @@ namespace ft
 
 	bool Obstacles::Contains(Vec3 p) const
 	{
+		if (world)
+			return world->Contains(p);
 		for (std::uint32_t id = 0; id < objects.size(); ++id) {
 			const auto& o = objects[id];
 			if (!o.closed || !Touch(p, p, o.low, o.high))

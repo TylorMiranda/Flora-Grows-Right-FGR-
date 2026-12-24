@@ -39,17 +39,20 @@ namespace ft
 	};
 	static Cell CellOf(Vec3 p, float size) { return { int(std::floor(p.x / size)), int(std::floor(p.y / size)), int(std::floor(p.z / size)) }; }
 
-	PlantModel::PlantModel(Mesh a_source, const std::vector<AlphaMap>& alphas, const Settings& a_settings) :
-		settings(a_settings), source(std::move(a_source))
+	PlantModel::PlantModel(Mesh a_source, const std::vector<AlphaMap>& a_alphas, const Settings& a_settings) :
+		settings(a_settings), source(std::move(a_source)), alphas(a_alphas)
 	{
 		source.alphaTested.resize(source.triangles.size(), 0);
 		source.shape.resize(source.triangles.size(), 0);
+		for (auto& a : alphas)
+			a.Index();
 		Subdivide(alphas);
 		DropTransparent();
 		Connect();
 		Measure();
 		FindPlants();
 		BuildSections();
+		native = Meetings(points, nullptr);
 	}
 
 	bool AlphaMap::Opaque(float u, float v) const
@@ -58,6 +61,57 @@ namespace ft
 		v -= std::floor(v);
 		const int x = std::min(int(u * width), width - 1), y = std::min(int(v * height), height - 1);
 		return texels[std::size_t(y) * width + x] >= threshold;
+	}
+
+	bool AlphaMap::Touches(const std::array<std::array<float, 2>, 3>& uv) const
+	{
+		float x[3], y[3];
+		for (int i = 0; i < 3; ++i) {
+			x[i] = uv[i][0] * width;
+			y[i] = uv[i][1] * height;
+		}
+		const float area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+		const float turn = area < 0 ? -1.f : 1.f;
+		const int x0 = int(std::floor(std::min({ x[0], x[1], x[2] }))), x1 = int(std::floor(std::max({ x[0], x[1], x[2] })));
+		const int y0 = int(std::floor(std::min({ y[0], y[1], y[2] }))), y1 = int(std::floor(std::max({ y[0], y[1], y[2] })));
+		auto wrap = [](int v, int n) { return ((v % n) + n) % n; };
+		if (!below.empty() && x1 - x0 < width && y1 - y0 < height) {
+			const int a = wrap(x0, width), b = a + x1 - x0, c = wrap(y0, height), d = c + y1 - y0;
+			if (b < width && d < height) {
+				auto count = [&](int i, int j) { return below[std::size_t(j) * (width + 1) + i]; };
+				if (count(b + 1, d + 1) - count(a, d + 1) - count(b + 1, c) + count(a, c) == 0)
+					return false;
+			}
+		}
+		if (Opaque((uv[0][0] + uv[1][0] + uv[2][0]) / 3, (uv[0][1] + uv[1][1] + uv[2][1]) / 3))
+			return true;
+		for (int j = y0; j <= y1; ++j)
+			for (int i = x0; i <= x1; ++i) {
+				if (texels[std::size_t(wrap(j, height)) * width + wrap(i, width)] < threshold)
+					continue;
+				bool out = false;
+				for (int k = 0; k < 3 && !out; ++k) {  // texel square against each edge
+					const int m = (k + 1) % 3;
+					const float ex = (x[m] - x[k]) * turn, ey = (y[m] - y[k]) * turn;
+					const float px = i + (ey < 0 ? 1.f : 0.f), py = j + (ex > 0 ? 1.f : 0.f);
+					out = ex * (py - y[k]) - ey * (px - x[k]) < 0;
+				}
+				if (!out)
+					return true;
+			}
+		return false;
+	}
+
+	void AlphaMap::Index()
+	{
+		if (texels.empty() || !below.empty())
+			return;
+		below.assign(std::size_t(width + 1) * (height + 1), 0);
+		for (int y = 0; y < height; ++y)
+			for (std::uint32_t x = 0, row = 0; x < std::uint32_t(width); ++x) {
+				row += texels[std::size_t(y) * width + x] >= threshold;
+				below[std::size_t(y + 1) * (width + 1) + x + 1] = below[std::size_t(y) * (width + 1) + x + 1] + row;
+			}
 	}
 
 	void PlantModel::Subdivide(const std::vector<AlphaMap>& alphas)
@@ -136,7 +190,7 @@ namespace ft
 			};
 			auto emit = [&](std::array<std::uint32_t, 3> v, std::uint32_t cell) {
 				const int seen = coverage(v);
-				if (!seen)
+				if (!seen && !alpha->Touches({ { { verts[v[0]].u, verts[v[0]].v }, { verts[v[1]].u, verts[v[1]].v }, { verts[v[2]].u, verts[v[2]].v } } }))
 					return;
 				(seen >= 25 ? pieces : fringe).push_back({ v, s, cell });
 				for (auto i : v) {
@@ -375,6 +429,25 @@ namespace ft
 		for (std::uint32_t i = 0; i < points.size(); ++i)
 			plant[i] = id.try_emplace(find(i), std::uint32_t(id.size())).first->second;
 		plantCount = std::uint32_t(id.size());
+		feet.assign(plantCount, {});
+		lowest.assign(plantCount, { Far, Far, Far });
+		highest.assign(plantCount, { -Far, -Far, -Far });
+		for (std::uint32_t i = 0; i < points.size(); ++i) {
+			auto &l = lowest[plant[i]], &h = highest[plant[i]];
+			const auto p = points[i];
+			l = { std::min(l.x, p.x - settings.detail), std::min(l.y, p.y - settings.detail), std::min(l.z, p.z - settings.detail) };
+			h = { std::max(h.x, p.x + settings.detail), std::max(h.y, p.y + settings.detail), std::max(h.z, p.z + settings.detail) };
+		}
+		std::vector<float> count(plantCount, 0);
+		for (std::uint32_t i = 0; i < points.size(); ++i)
+			if (previous[i] == None) {
+				feet[plant[i]] = feet[plant[i]] + points[i];
+				++count[plant[i]];
+			}
+		for (std::uint32_t k = 0; k < plantCount; ++k) {
+			feet[k] = feet[k] * (1 / count[k]);
+			feet[k].z = 0;  // the level the mesh was made to stand at
+		}
 	}
 
 	// Slice the plant into bands of equal distance from the ground. Each connected
@@ -601,6 +674,306 @@ namespace ft
 		return at(own) * (1 - share) + at(other) * share;
 	}
 
+	static bool Crosses(const std::array<Vec3, 3>& s, const std::array<Vec3, 3>& t)
+	{
+		auto through = [](const std::array<Vec3, 3>& e, const std::array<Vec3, 3>& f) {
+			const Vec3 u = f[1] - f[0], v = f[2] - f[0], n = Cross(u, v);
+			const float nn = Dot(n, n);
+			if (nn < 1e-14f)
+				return false;
+			for (int i = 0; i < 3; ++i) {
+				const Vec3 a = e[i], b = e[(i + 1) % 3];
+				const float da = Dot(a - f[0], n), db = Dot(b - f[0], n);
+				if ((da > 0) == (db > 0))
+					continue;
+				const Vec3 d = a + (b - a) * (da / (da - db)) - f[0];
+				const float y = Dot(Cross(d, v), n) / nn, z = Dot(Cross(u, d), n) / nn;
+				if (y >= 0 && z >= 0 && y + z <= 1)
+					return true;
+			}
+			return false;
+		};
+		return through(s, t) || through(t, s);
+	}
+
+	std::vector<PlantModel::Meeting> PlantModel::Meetings(const std::vector<Vec3>& placed, const std::vector<std::uint8_t>* member) const
+	{
+		const float size = settings.detail * 2;
+		std::unordered_map<Cell, std::vector<std::uint32_t>, CellHash> grid;
+		std::vector<std::array<Vec3, 3>> shape(pieces.size());
+		std::vector<std::uint32_t> home(pieces.size());
+		std::vector<Meeting> found;
+		Vec3 near{ Far, Far, Far }, far{ -Far, -Far, -Far };
+		std::uint32_t whose = None;
+		auto each = [&](std::uint32_t i, bool insert) {
+			Vec3 l = shape[i][0], h = l;
+			for (auto p : shape[i]) {
+				l = { std::min(l.x, p.x), std::min(l.y, p.y), std::min(l.z, p.z) };
+				h = { std::max(h.x, p.x), std::max(h.y, p.y), std::max(h.z, p.z) };
+			}
+			if (insert) {
+				near = { std::min(near.x, l.x), std::min(near.y, l.y), std::min(near.z, l.z) };
+				far = { std::max(far.x, h.x), std::max(far.y, h.y), std::max(far.z, h.z) };
+			} else if (l.x > far.x || h.x < near.x || l.y > far.y || h.y < near.y || l.z > far.z || h.z < near.z)
+				return;
+			const auto a = CellOf(l, size), b = CellOf(h, size);
+			for (int x = a.x; x <= b.x; ++x)
+				for (int y = a.y; y <= b.y; ++y)
+					for (int z = a.z; z <= b.z; ++z) {
+						const auto it = insert ? grid.try_emplace({ x, y, z }).first : grid.find({ x, y, z });
+						if (it == grid.end())
+							continue;
+						for (auto j : it->second) {
+							const auto s = home[i], t = home[j];
+							if (s == t || sections[s].parent == std::int32_t(t) || sections[t].parent == std::int32_t(s))
+								continue;
+							if (Crosses(shape[i], shape[j]))
+								found.push_back(std::minmax(s, t));
+						}
+						if (insert)
+							it->second.push_back(i);
+					}
+		};
+		std::vector<std::uint32_t> others;
+		for (std::uint32_t i = 0; i < pieces.size(); ++i) {
+			const auto& v = pieces[i].v;
+			shape[i] = { placed[point[v[0]]], placed[point[v[1]]], placed[point[v[2]]] };
+			home[i] = std::max({ section[point[v[0]]], section[point[v[1]]], section[point[v[2]]] });
+			if (!member || (*member)[home[i]]) {
+				if (member && whose == None)
+					whose = plant[point[v[0]]];
+				each(i, true);
+			} else
+				others.push_back(i);
+		}
+		for (auto i : others)
+			if (plant[point[pieces[i].v[0]]] == whose)
+				each(i, false);
+		std::sort(found.begin(), found.end());
+		found.erase(std::unique(found.begin(), found.end()), found.end());
+		return found;
+	}
+
+	std::vector<std::array<Vec3, 3>> PlantModel::Visible(const Mesh& mesh, const Transform& transform) const
+	{
+		std::vector<std::array<Vec3, 3>> out;
+		const float size = std::max(2.f, settings.detail);
+		for (std::size_t s = 0; s < mesh.triangles.size(); ++s) {
+			const auto& t = mesh.triangles[s];
+			const Vertex &a = mesh.vertices[t[0]], &b = mesh.vertices[t[1]], &c = mesh.vertices[t[2]];
+			const auto shape = s < mesh.shape.size() ? mesh.shape[s] : 0;
+			const auto* alpha = s < mesh.alphaTested.size() && mesh.alphaTested[s] && shape < alphas.size() && !alphas[shape].texels.empty() ? &alphas[shape] : nullptr;
+			const float longest = std::max({ Length(a.pos - b.pos), Length(b.pos - c.pos), Length(c.pos - a.pos) });
+			const int n = alpha ? std::clamp(int(std::ceil(longest / size)), 1, 64) : 1;
+			auto at = [&](float x, float y) { return a.pos + (b.pos - a.pos) * (x / n) + (c.pos - a.pos) * (y / n); };
+			auto add = [&](std::array<std::pair<int, int>, 3> g) {
+				if (alpha) {
+					auto uv = [&](std::pair<int, int> p) {
+						const float f = float(p.first) / n, h = float(p.second) / n;
+						return std::array{ a.u + (b.u - a.u) * f + (c.u - a.u) * h, a.v + (b.v - a.v) * f + (c.v - a.v) * h };
+					};
+					const bool seen = alpha->Touches({ uv(g[0]), uv(g[1]), uv(g[2]) });
+					if (!seen)
+						return;
+				}
+				out.push_back({ transform.Apply(at(float(g[0].first), float(g[0].second))), transform.Apply(at(float(g[1].first), float(g[1].second))), transform.Apply(at(float(g[2].first), float(g[2].second))) });
+			};
+			for (int i = 0; i < n; ++i)
+				for (int j = 0; i + j < n; ++j) {
+					add({ { { i, j }, { i + 1, j }, { i, j + 1 } } });
+					if (i + j + 1 < n)
+						add({ { { i + 1, j }, { i + 1, j + 1 }, { i, j + 1 } } });
+				}
+		}
+		return out;
+	}
+
+	int PlantModel::Scrub(Mesh& mesh, const Transform& transform, const Obstacles& obstacles) const
+	{
+		constexpr int Parts = 8;
+		int removed = 0;
+		Mesh out;
+		out.vertices = mesh.vertices;
+		auto touches = [&](Vec3 a, Vec3 b, Vec3 c) {
+			a = transform.Apply(a), b = transform.Apply(b), c = transform.Apply(c);
+			return obstacles.HitsSegment(a, b) || obstacles.HitsSegment(b, c) || obstacles.HitsSegment(c, a) || obstacles.Pierces(a, b, c) || obstacles.Contains(a) || obstacles.Contains(b) || obstacles.Contains(c);
+		};
+		for (std::size_t s = 0; s < mesh.triangles.size(); ++s) {
+			const auto t = mesh.triangles[s];
+			const auto card = mesh.alphaTested[s], shape = mesh.shape[s];
+			const auto* alpha = card && shape < alphas.size() && !alphas[shape].texels.empty() ? &alphas[shape] : nullptr;
+			auto seen = [&](const Vertex& a, const Vertex& b, const Vertex& c) { return !alpha || alpha->Touches({ { { a.u, a.v }, { b.u, b.v }, { c.u, c.v } } }); };
+			auto keep = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c) {
+				out.triangles.push_back({ a, b, c });
+				out.alphaTested.push_back(card);
+				out.shape.push_back(shape);
+			};
+			auto refine = [&](auto& self, std::uint32_t a, std::uint32_t b, std::uint32_t c, int depth) -> void {
+				if (!touches(out.vertices[a].pos, out.vertices[b].pos, out.vertices[c].pos)) {
+					keep(a, b, c);
+					return;
+				}
+				if (!seen(out.vertices[a], out.vertices[b], out.vertices[c])) {
+					if (depth == 0)
+						keep(a, b, c);
+					return;
+				}
+				const float longest = std::max({ Length(out.vertices[a].pos - out.vertices[b].pos), Length(out.vertices[b].pos - out.vertices[c].pos), Length(out.vertices[c].pos - out.vertices[a].pos) });
+				if (depth == Parts || longest < 0.4f) {
+					++removed;
+					return;
+				}
+				std::array<std::uint32_t, 3> m;
+				const std::array<std::uint32_t, 3> v{ a, b, c };
+				for (int i = 0; i < 3; ++i) {
+					m[i] = std::uint32_t(out.vertices.size());
+					out.vertices.push_back(Mix(out.vertices[v[i]], out.vertices[v[(i + 1) % 3]], 0.5f));
+				}
+				self(self, a, m[0], m[2], depth + 1);
+				self(self, m[0], b, m[1], depth + 1);
+				self(self, m[2], m[1], c, depth + 1);
+				self(self, m[0], m[1], m[2], depth + 1);
+			};
+			refine(refine, t[0], t[1], t[2], 0);
+		}
+		if (removed) {
+			std::vector<std::uint32_t> to(out.vertices.size(), None);  // drop vertices nothing uses
+			std::vector<Vertex> used;
+			for (auto& t : out.triangles)
+				for (auto& v : t) {
+					if (to[v] == None) {
+						to[v] = std::uint32_t(used.size());
+						used.push_back(out.vertices[v]);
+					}
+					v = to[v];
+				}
+			out.vertices = std::move(used);
+			mesh = std::move(out);
+		}
+		return removed;
+	}
+
+	std::pair<Vec3, Vec3> PlantModel::PlantBounds(std::uint32_t k, const Transform& transform) const
+	{
+		Vec3 wl{ Far, Far, Far }, wh{ -Far, -Far, -Far };
+		for (int i = 0; i < 8; ++i) {
+			const auto p = transform.Apply({ i & 1 ? highest[k].x : lowest[k].x, i & 2 ? highest[k].y : lowest[k].y, i & 4 ? highest[k].z : lowest[k].z });
+			wl = { std::min(wl.x, p.x), std::min(wl.y, p.y), std::min(wl.z, p.z) };
+			wh = { std::max(wh.x, p.x), std::max(wh.y, p.y), std::max(wh.z, p.z) };
+		}
+		return { wl, wh };
+	}
+
+	Vec3 PlantModel::Foot(std::uint32_t k) const { return feet[k]; }
+
+	std::pair<Vec3, Vec3> PlantModel::Bounds(const Transform& transform) const
+	{
+		Vec3 wl{ Far, Far, Far }, wh{ -Far, -Far, -Far };
+		for (int i = 0; i < 8; ++i) {
+			const auto p = transform.Apply({ i & 1 ? high.x : low.x, i & 2 ? high.y : low.y, i & 4 ? high.z : low.z });
+			wl = { std::min(wl.x, p.x), std::min(wl.y, p.y), std::min(wl.z, p.z) };
+			wh = { std::max(wh.x, p.x), std::max(wh.y, p.y), std::max(wh.z, p.z) };
+		}
+		return { wl, wh };
+	}
+
+	std::vector<std::array<Vec3, 3>> Field::Near(Vec3 low, Vec3 high) const
+	{
+		std::vector<std::uint32_t> ids;
+		for (int x = int(std::floor(low.x / Tile)); x <= int(std::floor(high.x / Tile)); ++x)
+			for (int y = int(std::floor(low.y / Tile)); y <= int(std::floor(high.y / Tile)); ++y)
+				if (const auto it = tiles.find({ x, y }); it != tiles.end())
+					ids.insert(ids.end(), it->second.begin(), it->second.end());
+		std::sort(ids.begin(), ids.end());
+		ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+		std::vector<std::array<Vec3, 3>> out;
+		for (auto i : ids) {
+			const auto& t = settled[i];
+			auto beyond = [&](float Vec3::*axis) { return std::min({ t[0].*axis, t[1].*axis, t[2].*axis }) > high.*axis || std::max({ t[0].*axis, t[1].*axis, t[2].*axis }) < low.*axis; };
+			if (!beyond(&Vec3::x) && !beyond(&Vec3::y) && !beyond(&Vec3::z))
+				out.push_back(t);
+		}
+		return out;
+	}
+
+	void Field::Settle(const std::vector<std::array<Vec3, 3>>& tissue)
+	{
+		for (const auto& t : tissue) {
+			const auto id = std::uint32_t(settled.size());
+			settled.push_back(t);
+			const auto [x0, x1] = std::minmax({ t[0].x, t[1].x, t[2].x });
+			const auto [y0, y1] = std::minmax({ t[0].y, t[1].y, t[2].y });
+			for (int x = int(std::floor(x0 / Tile)); x <= int(std::floor(x1 / Tile)); ++x)
+				for (int y = int(std::floor(y0 / Tile)); y <= int(std::floor(y1 / Tile)); ++y)
+					tiles[{ x, y }].push_back(id);
+		}
+	}
+
+	Result Field::Place(const PlantModel& model, const Transform& transform)
+	{
+		Result total;
+		std::vector<Result> each;
+		bool changed = false;
+		for (std::uint32_t k = 0; k < model.PlantCount(); ++k) {
+			// Stand each plant on the ground under its own base, not under the middle of the mesh
+			Transform seat = transform;
+			Vec3 shift;
+			float ground;
+			Vec3 normal;
+			const Vec3 foot = transform.Apply(model.Foot(k));
+			if (world.Ground(foot.x, foot.y, ground, normal) && std::fabs(ground - foot.z) > 1) {
+				seat.move.z += ground - foot.z;
+				shift = transform.TurnBack({ 0, 0, ground - foot.z }) * (1 / transform.scale);
+			}
+			const bool moved = seat.move.z != transform.move.z;
+			auto [low, high] = model.PlantBounds(k, seat);
+			const float spread = (high.z - low.z) * 0.75f;  // room a bent shoot can swing into
+			const Obstacles around(world, Near(low - Vec3{ spread, spread, spread }, high + Vec3{ spread, spread, spread }));
+			auto r = model.Trim(seat, around, k, true);
+			if (r.state != Result::State::Removed) {
+				r.slivers = model.Scrub(r.mesh, seat, around);
+				if (r.mesh.triangles.empty())
+					r.state = Result::State::Removed;
+				else if (r.slivers)
+					r.state = Result::State::Changed;
+			}
+			if (r.state != Result::State::Removed) {
+				Settle(model.Visible(r.mesh, seat));
+				if (moved) {
+					for (auto& v : r.mesh.vertices)
+						v.pos = v.pos + shift;
+					r.state = Result::State::Changed;
+					r.reseated = 1;
+				}
+			}
+			changed |= r.state != Result::State::Untouched;
+			each.push_back(std::move(r));
+		}
+		if (!changed)
+			return total;
+		total.state = Result::State::Removed;
+		for (const auto& r : each) {
+			total.plantsRemoved += r.plantsRemoved;
+			total.bent += r.bent;
+			total.forced += r.forced;
+			total.sectionsRemoved += r.sectionsRemoved;
+			total.leavesRemoved += r.leavesRemoved;
+			total.nubs += r.nubs;
+			total.slivers += r.slivers;
+			total.reseated += r.reseated;
+			if (r.state == Result::State::Removed)
+				continue;
+			total.state = Result::State::Changed;
+			const auto base = std::uint32_t(total.mesh.vertices.size());
+			total.mesh.vertices.insert(total.mesh.vertices.end(), r.mesh.vertices.begin(), r.mesh.vertices.end());
+			for (auto t : r.mesh.triangles)
+				total.mesh.triangles.push_back({ t[0] + base, t[1] + base, t[2] + base });
+			total.mesh.alphaTested.insert(total.mesh.alphaTested.end(), r.mesh.alphaTested.begin(), r.mesh.alphaTested.end());
+			total.mesh.shape.insert(total.mesh.shape.end(), r.mesh.shape.begin(), r.mesh.shape.end());
+		}
+		return total;
+	}
+
 	std::vector<Vec3> PlantModel::Centres() const
 	{
 		std::vector<Vec3> centre(sections.size());
@@ -614,7 +987,7 @@ namespace ft
 		return centre;
 	}
 
-	static constexpr float Skin = 0.5f;  // how far tissue may sink into the ground before it counts
+	static constexpr float Skin = 0.02f;  // how far tissue may sink into the ground before it counts
 
 	static bool Underground(const Obstacles& obstacles, Vec3 world)
 	{
@@ -641,7 +1014,7 @@ namespace ft
 	{
 		Vec3 at, normal;
 		const Vec3 w = transform.Apply(p);
-		return obstacles.Cast(w, w + Vec3{ 0, 0, (high.z - low.z) * 1.5f * transform.scale }, at, normal);
+		return obstacles.Solid().Cast(w, w + Vec3{ 0, 0, (high.z - low.z) * 1.5f * transform.scale }, at, normal);
 	}
 
 	bool PlantModel::Stuck(const std::vector<std::uint8_t>& member, const Transform& transform, const Obstacles& obstacles, const Bend& bend, std::vector<std::uint8_t>& stuck) const
@@ -674,6 +1047,18 @@ namespace ft
 				if (!blame(*std::max_element(t.begin(), t.end(), [&](auto l, auto r) { return distance[l] < distance[r]; })))
 					return false;
 		}
+		// Bending must not push the plant through itself
+		std::vector<Vec3> own(points.size());
+		for (std::uint32_t i = 0; i < points.size(); ++i)
+			own[i] = member[section[i]] ? Carry(bend, i, points[i]) : points[i];
+		for (auto [a, b] : Meetings(own, &member)) {
+			auto known = [&](std::int64_t s, std::int64_t t) { return s >= 0 && t >= 0 && std::binary_search(native.begin(), native.end(), Meeting(std::minmax(std::uint32_t(s), std::uint32_t(t)))); };
+			const std::int64_t pa = sections[a].parent, pb = sections[b].parent;
+			if (known(a, b) || known(pa, b) || known(a, pb) || known(pa, pb) || plant[sections[a].entry] != plant[sections[b].entry])
+				continue;
+			stuck[member[b] && (!member[a] || sections[b].leaf || sections[b].start > sections[a].start) ? b : a] = 1;
+		}
+
 		// A tip pushed underneath an object has to come out into the open. If it does not, it is
 		// lost back to its last fork. Tips that always lived under a ledge are left alone.
 		const auto centre = Centres();
@@ -759,7 +1144,7 @@ namespace ft
 		}
 		bend.moved = bend.joint;
 
-		struct Touch { std::uint32_t by; std::uint32_t in; float push{}; Vec3 normal; };
+		struct Touch { std::uint32_t by; std::uint32_t in; float push{}; Vec3 normal; Vec3 seen{ Far, Far, Far }; float room{}; };
 		std::vector<Touch> touches;  // the outline of each section
 		for (auto k : mine) {
 			std::vector<std::uint32_t> chosen;
@@ -799,7 +1184,7 @@ namespace ft
 				for (float r = settings.detail; r <= length * 2; r += settings.detail * 2) {
 					const Vec3 low = transform.Apply(from + way * r), high = transform.Apply(from + way * r + Vec3{ 0, 0, length * 2 });
 					Vec3 at, n;
-					if (obstacles.Cast(low, high, at, n) || obstacles.Contains(low))
+					if (obstacles.Solid().Cast(low, high, at, n) || obstacles.Contains(low))
 						continue;
 					const float cost = r - (lean.x * way.x + lean.y * way.y) * 0.5f;
 					if (cost < best) {
@@ -839,6 +1224,7 @@ namespace ft
 					for (auto k : mine)
 						shaded[k] = sections[k].start <= grown && Covered(rigid(k, centre[k]), transform, obstacles);
 				for (int round = 0; round < (step < growth ? 5 : 1); ++round) {
+					float change = 0;
 					int pressing = 0;
 					for (const auto& t : touches)
 						pressing += t.push > 0;
@@ -855,7 +1241,15 @@ namespace ft
 						if (obstacles.Cast(transform.Apply(behind), w, at, n)) {
 							t.normal = transform.TurnBack(n);
 							depth = Dot(at - w, n) / transform.scale + margin;
-						} else if (obstacles.Nearest(w, margin * transform.scale * 2, at, n)) {
+						} else if (const float reach = margin * transform.scale * 2; Length(w - t.seen) + reach < t.room) {
+							// still inside a space already known to be empty
+						} else if (!obstacles.Nearest(w, reach * 4, at, n)) {
+							t.seen = w;
+							t.room = reach * 4;
+						} else if (Length(w - at) >= reach) {
+							t.seen = w;
+							t.room = Length(w - at);
+						} else {
 							const float away = Length(w - at) / transform.scale;
 							const bool within = obstacles.Contains(w);
 							t.normal = transform.TurnBack(within ? n * -1.f : n);
@@ -916,9 +1310,15 @@ namespace ft
 							want = want + Homeward(bend.turn[sections[k].parent]) * std::min(0.5f, recover[k]);
 						if (const float l = Length(want), most = limit[k] * supple; l > most)
 							want = want * (most / l);
+						change = std::max(change, Length(want - twist[k]));
 						twist[k] = twist[k] + (want - twist[k]) * 0.5f;
 					}
 					pose();
+					if (change < 0.002f) {  // settled
+						if (step >= growth)
+							step = growth + rest;
+						break;
+					}
 				}
 			}
 			std::vector<std::uint8_t> stuck;
@@ -935,7 +1335,7 @@ namespace ft
 			}
 			if (!lost)
 				return true;
-			if (allowed && lost < leastLost && lost * 7 < all) {
+			if (allowed && lost < leastLost && lost * (woody ? 3 : 7) < all) {
 				leastLost = lost;
 				best = bend;
 				best.shed = stuck;
@@ -947,19 +1347,14 @@ namespace ft
 		return true;
 	}
 
-	Result PlantModel::Trim(const Transform& transform, const Obstacles& obstacles) const
+	Result PlantModel::Trim(const Transform& transform, const Obstacles& obstacles, std::uint32_t only, bool rebuild) const
 	{
 		Result result;
 		if (pieces.empty())
 			return result;
 
-		Vec3 wl{ Far, Far, Far }, wh{ -Far, -Far, -Far };
-		for (int i = 0; i < 8; ++i) {
-			const auto p = transform.Apply({ i & 1 ? high.x : low.x, i & 2 ? high.y : low.y, i & 4 ? high.z : low.z });
-			wl = { std::min(wl.x, p.x), std::min(wl.y, p.y), std::min(wl.z, p.z) };
-			wh = { std::max(wh.x, p.x), std::max(wh.y, p.y), std::max(wh.z, p.z) };
-		}
-		if (!obstacles.HasLand() && !obstacles.Overlaps(wl, wh))
+		const auto [wl, wh] = Bounds(transform);
+		if (!rebuild && !obstacles.HasLand() && !obstacles.Overlaps(wl, wh))
 			return result;
 
 		std::vector<Vec3> world(points.size());
@@ -972,11 +1367,15 @@ namespace ft
 
 		// Plants do not grow inside things: a base in an object removes the whole plant
 		std::vector<std::uint8_t> doomed(plantCount, 0);
+		// Plants left out of this call are treated as gone from the start
+		auto left_out = [&](std::uint32_t k) { return only != All && k != only; };
+		for (std::uint32_t k = 0; k < plantCount; ++k)
+			doomed[k] = left_out(k);
 		for (std::size_t i = 0; i < points.size(); ++i)
 			if (previous[i] == None && !doomed[plant[i]] && obstacles.Contains(world[i]))
 				doomed[plant[i]] = 1;
 		for (auto [a, b] : edges)
-			if (previous[a] == None && previous[b] == None && !doomed[plant[a]] && obstacles.HitsSegment(world[a], world[b]))
+			if (previous[a] == None && previous[b] == None && !doomed[plant[a]] && obstacles.Solid().HitsSegment(world[a], world[b]))
 				doomed[plant[a]] = 1;
 		if (obstacles.HasLand()) {  // a plant that never leaves the ground is not visible at all
 			std::vector<std::uint8_t> seen(plantCount, 0);
@@ -986,7 +1385,7 @@ namespace ft
 			for (std::uint32_t k = 0; k < plantCount; ++k)
 				doomed[k] |= !seen[k];
 		}
-		result.plantsRemoved = int(std::count(doomed.begin(), doomed.end(), 1));
+		result.plantsRemoved = int(std::count(doomed.begin(), doomed.end(), 1)) - (only != All ? int(plantCount) - 1 : 0);
 		any = result.plantsRemoved > 0;
 
 		for (std::size_t i = 0; i < points.size(); ++i) {
@@ -1010,6 +1409,8 @@ namespace ft
 		std::vector<std::uint8_t> fringeHit(fringe.size(), 0);
 		for (std::size_t i = 0; i < fringe.size(); ++i) {
 			const auto& v = fringe[i].v;
+			if (only != All && std::any_of(v.begin(), v.end(), [&](auto p) { return point[p] != None && plant[point[p]] != only; }))
+				continue;
 			if (hits({ transform.Apply(verts[v[0]].pos), transform.Apply(verts[v[1]].pos), transform.Apply(verts[v[2]].pos) }))
 				any = fringeHit[i] = 1;
 		}
@@ -1026,11 +1427,11 @@ namespace ft
 			}
 		};
 		for (auto [a, b] : edges)
-			if (obstacles.HitsSegment(world[a], world[b]))
+			if (!doomed[plant[a]] && obstacles.HitsSegment(world[a], world[b]))
 				contact(distance[a] > distance[b] ? a : b, std::min(distance[a], distance[b]));
 		for (const auto& p : pieces) {
 			std::array<std::uint32_t, 3> t{ point[p.v[0]], point[p.v[1]], point[p.v[2]] };
-			if (obstacles.Pierces(world[t[0]], world[t[1]], world[t[2]])) {
+			if (!doomed[plant[t[0]]] && obstacles.Pierces(world[t[0]], world[t[1]], world[t[2]])) {
 				std::sort(t.begin(), t.end(), [&](auto a, auto b) { return distance[a] < distance[b]; });
 				contact(t[2], distance[t[0]]);
 			}
@@ -1043,7 +1444,8 @@ namespace ft
 					clipStart[k] = std::min(clipStart[k], sections[k].start);
 				}
 		}
-		if (!any)
+		const bool untouched = !any;
+		if (!any && !rebuild)
 			return result;
 
 		// Trace each clipping section back to where its stem or branch begins
@@ -1514,7 +1916,7 @@ namespace ft
 			for (auto& v : t)
 				v = to[v];
 		out.vertices = std::move(merged);
-		result.state = out.triangles.empty() ? Result::State::Removed : Result::State::Changed;
+		result.state = untouched && !out.triangles.empty() ? Result::State::Untouched : out.triangles.empty() ? Result::State::Removed : Result::State::Changed;
 		return result;
 	}
 }
