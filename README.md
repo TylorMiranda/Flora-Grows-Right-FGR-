@@ -11,7 +11,8 @@ the tested geometry engine and readers for SE meshes and textures.
 ## Rules, in order
 
 1. Plant fully inside an object: removed.
-2. Blade, stem or branch whose base is inside an object: removed. The rest of the plant stays.
+2. Any part of the plant's base inside an object: the whole plant is removed. Plants don't
+   grow inside things. When one mesh holds several plants, each is judged separately.
 3. Anything else that clips: bent clear of the object, keeping its length and leaves.
 4. No bend up to the limit clears it: cut. Grass is cut to the ground, or to the base it
    shares with other blades. Branches are cut to the joint, leaving a capped nub.

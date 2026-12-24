@@ -28,10 +28,12 @@ int main(){
 		float hiR=Height(r.mesh,blades,14,30),hiL=Height(r.mesh,blades,-30,10);
 		std::printf("card: removed %d, clipped side height %.1f, other side %.1f\n",r.sectionsRemoved,hiR,hiL);
 		CHECK(hiR<8); CHECK(hiL>30); CHECK(Clean(r.mesh,blades,o)); }
-	{ // object covers one end of the shared base: only the shoots standing there go
-		auto o=Make(Box({6,-5,-5},{40,5,60})); auto r=card.Trim({},o); CHECK(r.state==Result::State::Changed);
-		float left=Height(r.mesh,blades,-30,3),right=Height(r.mesh,blades,6.5f,30); std::printf("base contact: covered side %.1f, clear side %.1f\n",right,left);
-		CHECK(right==0); CHECK(std::fabs(Height(r.mesh,blades,-30,3)-Height(one,blades,-30,3))<0.1f); CHECK(left>30); CHECK(Clean(r.mesh,blades,o)); }
+	{ // any part of the base in an object: the whole plant goes, blades on the clear side too
+		auto o=Make(Box({6,-5,-5},{40,5,60})); auto r=card.Trim({},o); CHECK(r.state==Result::State::Removed); CHECK(r.plantsRemoved==1); }
+	{ // two plants in one mesh: only the one rooted in the object goes
+		Mesh two=Tuft(); auto n=std::uint32_t(two.vertices.size()); for(auto v:Tuft().vertices){v.pos.x+=120;two.vertices.push_back(v);} for(auto q:Tuft().triangles){two.triangles.push_back({q[0]+n,q[1]+n,q[2]+n});two.alphaTested.push_back(1);}
+		PlantModel pair(two,blades,hb); CHECK(pair.PlantCount()==2); CHECK(shrub.PlantCount()==1); auto o=Make(Box({110,-9,-5},{150,9,30})); auto r=pair.Trim({},o);
+		CHECK(r.state==Result::State::Changed); CHECK(r.plantsRemoved==1); CHECK(Height(r.mesh,blades,60,200)==0); CHECK(Height(r.mesh,blades,-30,30)>40); CHECK(Clean(r.mesh,blades,o)); }
 	{ auto o=Make(Box({-60,-60,-10},{60,60,80})); CHECK(tuft.Trim({},o).state==Result::State::Removed); }
 	{ // one branch clips a wall: branch gone, nub left, trunk and the rest intact
 		auto o=Make(Box({30,-12,-10},{60,12,90})); auto r=shrub.Trim({},o);
@@ -57,7 +59,7 @@ int main(){
 		std::printf("one cell: %d tufts, 200 objects, %d clipping, %.0f ms on one thread\n",n,c,ms); }
 	{ // agreed rule: base inside an object = that part is removed, never bent out; tip under a ledge = bent
 		PlantModel tb(Tuft(),blades,hb), cb(one,blades,hb);
-		auto inside=Make(Box({6,-5,-5},{40,5,60})); auto r=cb.Trim({},inside); CHECK(r.bent==0); CHECK(r.sectionsRemoved>0); CHECK(Clean(r.mesh,blades,inside));
+		auto inside=Make(Box({6,-5,-5},{40,5,60})); auto r=cb.Trim({},inside); CHECK(r.state==Result::State::Removed);
 		CHECK(tb.Trim({},Make(Box({-60,-60,-10},{60,60,80}))).state==Result::State::Removed);
 		auto ledge=Make(Box({-2,-30,22},{60,30,32})); r=tb.Trim({},ledge); std::printf("ledge: %d bent, %d cut\n",r.bent,r.sectionsRemoved); CHECK(r.bent>0); CHECK(Clean(r.mesh,blades,ledge)); }
 	{ // bend first, cut only what cannot bend

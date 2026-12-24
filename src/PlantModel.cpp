@@ -44,6 +44,7 @@ namespace ft
 		DropTransparent();
 		Connect();
 		Measure();
+		FindPlants();
 		BuildSections();
 	}
 
@@ -332,6 +333,44 @@ namespace ft
 		}
 	}
 
+	// One mesh can hold several plants. Roots that touch or nearly touch are one plant,
+	// and everything else belongs to the plant it grows from.
+	void PlantModel::FindPlants()
+	{
+		constexpr float Reach = 3;
+		std::vector<std::uint32_t> group(points.size());
+		std::iota(group.begin(), group.end(), 0);
+		auto find = [&](std::uint32_t i) {
+			while (group[i] != i)
+				i = group[i] = group[group[i]];
+			return i;
+		};
+		std::unordered_map<Cell, std::vector<std::uint32_t>, CellHash> near;
+		std::unordered_map<std::uint32_t, std::uint32_t> rootOfPart;
+		for (std::uint32_t i = 0; i < points.size(); ++i) {
+			if (previous[i] != None) {
+				group[find(i)] = find(previous[i]);
+				continue;
+			}
+			if (auto [it, fresh] = rootOfPart.try_emplace(part[i], i); !fresh)
+				group[find(i)] = find(it->second);
+			const auto c = CellOf(points[i], Reach);
+			for (int x = -1; x <= 1; ++x)
+				for (int y = -1; y <= 1; ++y)
+					for (int z = -1; z <= 1; ++z)
+						if (auto it = near.find({ c.x + x, c.y + y, c.z + z }); it != near.end())
+							for (auto o : it->second)
+								if (Length(points[o] - points[i]) <= Reach)
+									group[find(i)] = find(o);
+			near[c].push_back(i);
+		}
+		std::unordered_map<std::uint32_t, std::uint32_t> id;
+		plant.resize(points.size());
+		for (std::uint32_t i = 0; i < points.size(); ++i)
+			plant[i] = id.try_emplace(find(i), std::uint32_t(id.size())).first->second;
+		plantCount = std::uint32_t(id.size());
+	}
+
 	// Slice the plant into bands of equal distance from the ground. Each connected
 	// patch in a band is one section, and sections form a tree that follows the stems.
 	void PlantModel::BuildSections()
@@ -501,8 +540,25 @@ namespace ft
 		std::vector<float> clipStart(sections.size(), Far);  // last clean distance before the contact
 		std::vector<std::uint8_t> lost(points.size(), 0);  // crown tissue that clips
 		bool any = false;
-		for (std::size_t i = 0; i < points.size(); ++i) {
+		for (std::size_t i = 0; i < points.size(); ++i)
 			world[i] = transform.Apply(points[i]);
+
+		// Plants do not grow inside things: a base in an object removes the whole plant
+		std::vector<std::uint8_t> doomed(plantCount, 0);
+		for (std::size_t i = 0; i < points.size(); ++i)
+			if (previous[i] == None && !doomed[plant[i]] && obstacles.Contains(world[i]))
+				doomed[plant[i]] = 1;
+		for (auto [a, b] : edges)
+			if (previous[a] == None && previous[b] == None && !doomed[plant[a]] && obstacles.HitsSegment(world[a], world[b]))
+				doomed[plant[a]] = 1;
+		result.plantsRemoved = int(std::count(doomed.begin(), doomed.end(), 1));
+		any = result.plantsRemoved > 0;
+
+		for (std::size_t i = 0; i < points.size(); ++i) {
+			if (doomed[plant[i]]) {
+				lost[i] = 1;
+				continue;
+			}
 			if (sections[section[i]].crown) {
 				if (obstacles.Contains(world[i]))
 					any = lost[i] = 1;
@@ -514,6 +570,8 @@ namespace ft
 			}
 		}
 		auto contact = [&](std::uint32_t outer, float inner) {  // blame the far end, not the stem behind it
+			if (doomed[plant[outer]])
+				return;
 			any = true;
 			const auto in = section[outer];
 			if (sections[in].crown)
@@ -561,7 +619,7 @@ namespace ft
 			traced[top] = 1;
 		}
 		for (std::uint32_t id = 0; id < sections.size(); ++id)  // shoots standing on lost crown tissue
-			if (const auto from = previous[sections[id].entry]; from != None && lost[from]) {
+			if (const auto from = previous[sections[id].entry]; from != None && lost[from] && !doomed[plant[from]]) {
 				cutAt[id] = 0;
 				traced[id] = 1;
 			}

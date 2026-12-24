@@ -98,6 +98,7 @@ namespace ft
 	{
 		enum class State { Untouched, Changed, Removed } state{ State::Untouched };
 		Mesh mesh;  // model space; only filled when Changed
+		int plantsRemoved{};    // whole plants whose base is inside an object
 		int bent{};             // shoots or branches bent clear
 		int sectionsRemoved{};  // stems, blades or branches
 		int leavesRemoved{};    // single leaf cards taken off a woody branch
@@ -109,6 +110,7 @@ namespace ft
 	public:
 		PlantModel(Mesh source, const AlphaMap& alpha, const Settings& settings);
 		Result Trim(const Transform& transform, const Obstacles& obstacles) const;
+		std::uint32_t PlantCount() const { return plantCount; }
 		std::size_t PieceCount() const { return pieces.size(); }
 
 	private:
@@ -130,6 +132,7 @@ namespace ft
 		void DropTransparent();
 		void Connect();
 		void Measure();
+		void FindPlants();
 		void BuildSections();
 
 		Settings settings;
@@ -145,6 +148,8 @@ namespace ft
 		std::vector<std::uint32_t> previous;
 		std::vector<std::uint32_t> section;
 		std::vector<std::uint32_t> part;         // connected piece of mesh each point belongs to
+		std::vector<std::uint32_t> plant;        // which separately rooted plant each point belongs to
+		std::uint32_t plantCount{};
 		std::vector<float> buried;               // per piece: how deep a branch base sits in its parent
 		std::vector<std::uint8_t> hangingLeaf;   // card joined to the plant rather than rooted
 		std::vector<Section> sections;
