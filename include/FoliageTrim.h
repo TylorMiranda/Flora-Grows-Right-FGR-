@@ -1,0 +1,153 @@
+// Foliage trimming core. No Skyrim or SKSE dependency, so it can be tested anywhere.
+//
+// PlantModel: built once per mesh and shared by every instance of it. Splits the
+//             mesh into fine pieces, drops transparent ones, measures distance from
+//             the ground along the plant, and derives the branching structure.
+// Trim():     run per placed plant. Finds clipping parts, traces each back, cuts.
+#pragma once
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+namespace ft
+{
+	struct Vec3
+	{
+		float x{}, y{}, z{};
+		Vec3 operator+(Vec3 o) const { return { x + o.x, y + o.y, z + o.z }; }
+		Vec3 operator-(Vec3 o) const { return { x - o.x, y - o.y, z - o.z }; }
+		Vec3 operator*(float s) const { return { x * s, y * s, z * s }; }
+	};
+	inline float Dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+	inline Vec3 Cross(Vec3 a, Vec3 b) { return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x }; }
+	inline float Length(Vec3 a) { return std::sqrt(Dot(a, a)); }
+
+	struct Vertex
+	{
+		Vec3 pos, normal;
+		float u{}, v{};
+		std::array<float, 4> color{ 1, 1, 1, 1 };  // alpha carries wind weight in Skyrim grass
+	};
+
+	struct Mesh
+	{
+		std::vector<Vertex> vertices;
+		std::vector<std::array<std::uint32_t, 3>> triangles;
+		std::vector<std::uint8_t> alphaTested;  // per triangle: 1 = leaf/blade card, 0 = solid
+	};
+
+	struct AlphaMap  // diffuse alpha channel; leave empty for opaque meshes
+	{
+		int width{}, height{};
+		std::vector<std::uint8_t> texels;
+		std::uint8_t threshold{ 128 };
+	};
+
+	enum class Kind { Herbaceous, Woody };
+
+	struct Settings
+	{
+		Kind kind{ Kind::Herbaceous };
+		float detail{ 1.5f };        // piece size in game units
+		float groundHeight{ 1.5f };  // model-space height at or under which tissue is rooted
+		float nubLength{ 4.0f };     // woody stub left past the joint
+		float minBranch{ 6.0f };     // shorter offshoots are not treated as branches
+		bool bend{ true };           // try bending before cutting
+		float maxBend{ 110.0f };     // degrees from base to tip; about 70 suits woody plants
+		float bentWind{ 0.0f };      // wind weight kept by bent shoots, so sway cannot push them back in
+		float crownHeight{ 8.0f };   // herbaceous forks below this are separate shoots
+	};
+
+	struct Transform  // world = rot * (p * scale) + move
+	{
+		std::array<Vec3, 3> rot{ Vec3{ 1, 0, 0 }, Vec3{ 0, 1, 0 }, Vec3{ 0, 0, 1 } };
+		Vec3 move;
+		float scale{ 1 };
+		Vec3 Apply(Vec3 p) const
+		{
+			p = p * scale;
+			return Vec3{ Dot(rot[0], p), Dot(rot[1], p), Dot(rot[2], p) } + move;
+		}
+	};
+
+	// Objects a plant may clip. Never add terrain: plants are supposed to enter it.
+	class Obstacles
+	{
+	public:
+		// closed: watertight, so tissue fully inside it also counts as clipping
+		void Add(const std::vector<Vec3>& vertices, const std::vector<std::array<std::uint32_t, 3>>& triangles, bool closed);
+		void Build();
+		bool Overlaps(Vec3 low, Vec3 high) const;
+		bool HitsSegment(Vec3 a, Vec3 b) const;
+		bool Pierces(Vec3 a, Vec3 b, Vec3 c) const;  // an object's edge passes through this triangle
+		bool Contains(Vec3 p) const;
+
+	private:
+		struct Tri { Vec3 a, b, c; std::uint32_t object; };
+		struct Node { Vec3 low, high; std::uint32_t first, count, right; };
+		struct Object { Vec3 low, high; bool closed; };
+		std::uint32_t Split(std::uint32_t first, std::uint32_t count);
+		template <class F> void Walk(Vec3 low, Vec3 high, F&& visit) const;
+		std::vector<Tri> tris;
+		std::vector<Node> nodes;
+		std::vector<Object> objects;
+	};
+
+	struct Result
+	{
+		enum class State { Untouched, Changed, Removed } state{ State::Untouched };
+		Mesh mesh;  // model space; only filled when Changed
+		int bent{};             // shoots or branches bent clear
+		int sectionsRemoved{};  // stems, blades or branches
+		int leavesRemoved{};    // single leaf cards taken off a woody branch
+		int nubs{};
+	};
+
+	class PlantModel
+	{
+	public:
+		PlantModel(Mesh source, const AlphaMap& alpha, const Settings& settings);
+		Result Trim(const Transform& transform, const Obstacles& obstacles) const;
+		std::size_t PieceCount() const { return pieces.size(); }
+
+	private:
+		// Rolls a shoot into an arc from its base. Keeps its length and carries its leaves along.
+		struct Bend
+		{
+			Vec3 base, along, toward;
+			float length{ 1 }, angle{};
+			Vec3 Turn(Vec3 v, float a) const;
+			Vec3 Apply(Vec3 p) const;
+			float AngleAt(Vec3 p) const;
+		};
+		bool FindBend(std::uint32_t top, const std::vector<std::uint8_t>& member, const Transform& transform, const Obstacles& obstacles, Bend& bend) const;
+		struct Piece { std::array<std::uint32_t, 3> v; std::uint32_t source; };
+		struct Link { std::uint32_t to; float length; };
+		struct Section { bool leaf{}, crown{}; std::uint32_t entry{}; float buried{}; std::int32_t parent{ -1 }; float start{ 1e30f }, end{}, reach{}, low{ 1e30f }; std::vector<std::uint32_t> children; };
+
+		void Subdivide(const AlphaMap& alpha);
+		void DropTransparent();
+		void Connect();
+		void Measure();
+		void BuildSections();
+
+		Settings settings;
+		Mesh source;
+		std::vector<Vertex> verts;               // render vertices of the pieces
+		std::vector<std::uint32_t> point;        // render vertex -> welded point
+		std::vector<Vec3> points;
+		std::vector<Piece> pieces;
+		std::vector<Piece> fringe;               // mostly transparent pieces bordering a card's tissue
+		std::vector<std::vector<Link>> links;
+		std::vector<std::array<std::uint32_t, 2>> edges;
+		std::vector<float> distance;             // along the plant, from the ground
+		std::vector<std::uint32_t> previous;
+		std::vector<std::uint32_t> section;
+		std::vector<std::uint32_t> part;         // connected piece of mesh each point belongs to
+		std::vector<float> buried;               // per piece: how deep a branch base sits in its parent
+		std::vector<std::uint8_t> hangingLeaf;   // card joined to the plant rather than rooted
+		std::vector<Section> sections;
+		Vec3 low, high;
+	};
+}
