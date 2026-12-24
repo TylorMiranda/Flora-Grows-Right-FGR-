@@ -691,8 +691,8 @@ namespace ft
 			// Stems are thickest, and stiffest, where most of the plant is still ahead of them
 			const float thick = 0.3f + 0.7f * std::min(1.f, (reach[k] - sections[k].start) / length);
 			give[k] = span / (woody ? thick * thick * thick * thick : thick * thick);
-			recover[k] = span / (length * 0.3f);
-			limit[k] = span / (woody ? 6 + 20 * thick : 2.5f + 3 * thick);  // tightest curl before it would snap
+			recover[k] = span / (length * (woody ? 0.3f : 0.9f));
+			limit[k] = span / (woody ? 6 + 20 * thick : 6 + 6 * thick);  // tightest curl before it would snap
 		}
 		bend.moved = bend.joint;
 
