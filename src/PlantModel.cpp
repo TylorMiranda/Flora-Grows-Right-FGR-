@@ -601,16 +601,61 @@ namespace ft
 		return at(own) * (1 - share) + at(other) * share;
 	}
 
+	std::vector<Vec3> PlantModel::Centres() const
+	{
+		std::vector<Vec3> centre(sections.size());
+		std::vector<float> count(sections.size(), 0);
+		for (std::uint32_t i = 0; i < points.size(); ++i) {
+			centre[section[i]] = centre[section[i]] + points[i];
+			++count[section[i]];
+		}
+		for (std::size_t k = 0; k < sections.size(); ++k)
+			centre[k] = centre[k] * (1 / count[k]);
+		return centre;
+	}
+
+	static constexpr float Skin = 0.5f;  // how far tissue may sink into the ground before it counts
+
+	static bool Underground(const Obstacles& obstacles, Vec3 world)
+	{
+		float height;
+		Vec3 normal;
+		return obstacles.Ground(world.x, world.y, height, normal) && world.z < height - Skin;
+	}
+
+	std::vector<std::uint8_t> PlantModel::Rooted(const Transform& transform, const Obstacles& obstacles) const
+	{
+		std::vector<std::uint8_t> below(sections.size(), 0), rooted(sections.size(), 1);
+		if (!obstacles.HasLand())
+			return rooted;
+		for (std::uint32_t i = 0; i < points.size(); ++i)
+			if (!below[section[i]])
+				below[section[i]] = Underground(obstacles, transform.Apply(points[i]));
+		for (std::size_t k = 0; k < sections.size(); ++k)
+			if (const auto parent = sections[k].parent; parent >= 0)
+				rooted[k] = rooted[parent] && below[parent];
+		return rooted;
+	}
+
+	bool PlantModel::Covered(Vec3 p, const Transform& transform, const Obstacles& obstacles) const
+	{
+		Vec3 at, normal;
+		const Vec3 w = transform.Apply(p);
+		return obstacles.Cast(w, w + Vec3{ 0, 0, (high.z - low.z) * 1.5f * transform.scale }, at, normal);
+	}
+
 	bool PlantModel::Stuck(const std::vector<std::uint8_t>& member, const Transform& transform, const Obstacles& obstacles, const Bend& bend, std::vector<std::uint8_t>& stuck) const
 	{
 		stuck.assign(sections.size(), 0);
+		const auto rooted = Rooted(transform, obstacles);
+		const bool land = obstacles.HasLand();
 		std::vector<Vec3> placed(points.size());
 		for (std::uint32_t i = 0; i < points.size(); ++i) {
 			const bool mine = member[section[i]];
 			const Vec3 p = mine ? Carry(bend, i, points[i]) : points[i];
-			if (mine && p.z < std::min(points[i].z, 0.f) - 0.5f)
-				stuck[section[i]] = 1;
 			placed[i] = transform.Apply(p);
+			if (mine && (land ? !rooted[section[i]] && Underground(obstacles, placed[i]) : p.z < std::min(points[i].z, 0.f) - Skin))
+				stuck[section[i]] = 1;
 			if (mine && !stuck[section[i]] && obstacles.Contains(placed[i]))
 				stuck[section[i]] = 1;
 		}
@@ -629,6 +674,25 @@ namespace ft
 				if (!blame(*std::max_element(t.begin(), t.end(), [&](auto l, auto r) { return distance[l] < distance[r]; })))
 					return false;
 		}
+		// A tip pushed underneath an object has to come out into the open. If it does not, it is
+		// lost back to its last fork. Tips that always lived under a ledge are left alone.
+		const auto centre = Centres();
+		for (std::uint32_t k = 0; k < sections.size(); ++k) {
+			if (!member[k] || std::any_of(sections[k].children.begin(), sections[k].children.end(), [&](auto c) { return member[c]; }))
+				continue;
+			const auto by = sections[k].entry;
+			if (!Covered(Carry(bend, by, centre[k]), transform, obstacles) || (Covered(centre[k], transform, obstacles) && !obstacles.Contains(transform.Apply(centre[k]))))
+				continue;
+			auto from = k;
+			while (sections[from].parent >= 0 && member[sections[from].parent]) {
+				const auto parent = std::uint32_t(sections[from].parent);
+				if (std::count_if(sections[parent].children.begin(), sections[parent].children.end(), [&](auto c) { return member[c]; }) > 1)
+					break;
+				from = parent;
+			}
+			stuck[from] = 1;
+		}
+
 		// A leaf is lost whole, and anything growing from a lost part goes too
 		std::vector<std::uint8_t> leafLost(floating.size(), 0);
 		for (std::size_t k = 0; k < sections.size(); ++k)
@@ -650,18 +714,17 @@ namespace ft
 		for (std::uint32_t c = top; c < sections.size(); ++c)
 			if (member[c])
 				mine.push_back(c);
-		std::vector<Vec3> centre(sections.size());
+		const auto centre = Centres();
+		const auto rooted = Rooted(transform, obstacles);
+		const bool land = obstacles.HasLand();
 		std::vector<std::uint32_t> count(sections.size(), 0);
 		std::vector<std::vector<std::uint32_t>> tissue(sections.size());
 		for (std::uint32_t i = 0; i < points.size(); ++i) {
 			const auto k = section[i];
-			centre[k] = centre[k] + points[i];
 			++count[k];
 			if (member[k])
 				tissue[k].push_back(i);
 		}
-		for (std::size_t k = 0; k < sections.size(); ++k)
-			centre[k] = centre[k] * (1.f / count[k]);
 
 		bend.grown = true;
 		bend.turn.assign(sections.size(), Same);
@@ -754,11 +817,16 @@ namespace ft
 
 		// First as a springy stem. If that cannot get past, let it curl tighter, the way a
 		// living stem grows into a shape. Stand further off if the fine outline still touches.
-		using Try = std::pair<float, float>;
+		// If a shoot ends up trapped underneath, let it reach sideways for the light.
+		struct Try { float margin, supple, side; };
 		constexpr auto Whole = std::numeric_limits<std::size_t>::max();
 		std::size_t leastLost = Whole;
 		Bend best;
-		for (auto [margin, supple] : { Try{ 0.6f, 1.f }, Try{ 1.4f, 1.f }, Try{ 1.f, 2.f }, Try{ 2.4f, 2.f }, Try{ 1.4f, 3.5f } }) {
+		std::vector<std::uint8_t> shaded(sections.size(), 0);
+		for (auto [margin, supple, side] : { Try{ 0.6f, 1, 0 }, Try{ 1.4f, 1, 0 }, Try{ 0.6f, 1, 1 }, Try{ 1, 2, 1 }, Try{ 2.4f, 2, 1 }, Try{ 1.4f, 3.5f, 2 } }) {
+			if (side > 0)
+				findLight(bend.joint[top]);
+			std::fill(shaded.begin(), shaded.end(), 0);
 			std::fill(twist.begin(), twist.end(), Vec3{});
 			for (auto& t : touches)
 				t.push = 0;
@@ -767,6 +835,9 @@ namespace ft
 			const int growth = std::max(1, int(std::ceil(length / stride))), rest = 60;
 			for (int step = 0; step < growth + rest; ++step) {
 				const float grown = sections[top].start + stride * (step + 1);
+				if (side > 0)
+					for (auto k : mine)
+						shaded[k] = sections[k].start <= grown && Covered(rigid(k, centre[k]), transform, obstacles);
 				for (int round = 0; round < (step < growth ? 5 : 1); ++round) {
 					int pressing = 0;
 					for (const auto& t : touches)
@@ -790,7 +861,14 @@ namespace ft
 							t.normal = transform.TurnBack(within ? n * -1.f : n);
 							depth = within ? away + margin : margin - away;
 						}
-						if (const float floor = std::min(points[t.by].z, 0.f); p.z < floor && depth < floor - p.z) {
+						float height;
+						if (land) {
+							if (!rooted[t.in] && obstacles.Ground(w.x, w.y, height, n))
+								if (const float into = (height - w.z) * n.z / transform.scale + margin * 0.5f; into > std::max(0.f, depth)) {
+									t.normal = transform.TurnBack(n);
+									depth = into;
+								}
+						} else if (const float floor = std::min(points[t.by].z, 0.f); p.z < floor && depth < floor - p.z) {
 							t.normal = { 0, 0, 1 };
 							depth = floor - p.z;
 						}
@@ -830,7 +908,11 @@ namespace ft
 						}
 						Vec3 want = (leverage[k] - Cross(bend.moved[k], load[k])) * give[k];
 						// Growing tips turn back to their natural direction once there is room
-						if (k != top)
+						if (shaded[k]) {
+							const Vec3 along = Mul(bend.turn[k], centre[k] - bend.joint[k]);
+							if (const float l = Length(along); l > 0.01f)
+								want = want + Cross(along * (1 / l), light) * std::min(0.6f, recover[k] * side * 2);
+						} else if (k != top)
 							want = want + Homeward(bend.turn[sections[k].parent]) * std::min(0.5f, recover[k]);
 						if (const float l = Length(want), most = limit[k] * supple; l > most)
 							want = want * (most / l);
@@ -877,7 +959,7 @@ namespace ft
 			wl = { std::min(wl.x, p.x), std::min(wl.y, p.y), std::min(wl.z, p.z) };
 			wh = { std::max(wh.x, p.x), std::max(wh.y, p.y), std::max(wh.z, p.z) };
 		}
-		if (!obstacles.Overlaps(wl, wh))
+		if (!obstacles.HasLand() && !obstacles.Overlaps(wl, wh))
 			return result;
 
 		std::vector<Vec3> world(points.size());
@@ -896,6 +978,14 @@ namespace ft
 		for (auto [a, b] : edges)
 			if (previous[a] == None && previous[b] == None && !doomed[plant[a]] && obstacles.HitsSegment(world[a], world[b]))
 				doomed[plant[a]] = 1;
+		if (obstacles.HasLand()) {  // a plant that never leaves the ground is not visible at all
+			std::vector<std::uint8_t> seen(plantCount, 0);
+			for (std::size_t i = 0; i < points.size(); ++i)
+				if (!seen[plant[i]])
+					seen[plant[i]] = !Underground(obstacles, world[i]);
+			for (std::uint32_t k = 0; k < plantCount; ++k)
+				doomed[k] |= !seen[k];
+		}
 		result.plantsRemoved = int(std::count(doomed.begin(), doomed.end(), 1));
 		any = result.plantsRemoved > 0;
 
@@ -944,6 +1034,14 @@ namespace ft
 				std::sort(t.begin(), t.end(), [&](auto a, auto b) { return distance[a] < distance[b]; });
 				contact(t[2], distance[t[0]]);
 			}
+		}
+		if (obstacles.HasLand()) {
+			const auto rooted = Rooted(transform, obstacles);
+			for (std::uint32_t i = 0; i < points.size(); ++i)
+				if (const auto k = section[i]; !rooted[k] && !doomed[plant[i]] && Underground(obstacles, world[i])) {
+					any = clipped[k] = 1;
+					clipStart[k] = std::min(clipStart[k], sections[k].start);
+				}
 		}
 		if (!any)
 			return result;
@@ -1020,7 +1118,8 @@ namespace ft
 					if (step < 3 && pivot != path.back())
 						continue;  // try to grow from further up first
 					bend = {};
-					if (!FindBend(pivot, member, transform, obstacles, bend))
+					std::vector<std::uint8_t> stuck;
+					if (!FindBend(pivot, member, transform, obstacles, bend) || !Stuck(member, transform, obstacles, bend, stuck) || std::count(stuck.begin(), stuck.end(), 1))
 						continue;
 				}
 				for (std::uint32_t c = top; c < sections.size(); ++c)
@@ -1107,6 +1206,24 @@ namespace ft
 				return -Far;
 			return cut - distance[p];
 		};
+
+		// Do not leave a bare stump behind
+		std::vector<int> whole(plantCount, 0), left(plantCount, 0);
+		std::vector<float> tall(plantCount, 0), stands(plantCount, 0);
+		for (std::uint32_t i = 0; i < points.size(); ++i) {
+			++whole[plant[i]];
+			tall[plant[i]] = std::max(tall[plant[i]], distance[i]);
+			if (keep(i) > 0) {
+				++left[plant[i]];
+				stands[plant[i]] = std::max(stands[plant[i]], distance[i]);
+			}
+		}
+		auto stump = [&](std::uint32_t k) { return !doomed[k] && left[k] < whole[k] && (left[k] * 7 < whole[k] || stands[k] < tall[k] * 0.2f); };
+		for (std::uint32_t i = 0; i < points.size(); ++i)
+			if (stump(plant[i]))
+				lost[i] = 1;
+		for (std::uint32_t k = 0; k < plantCount; ++k)
+			result.plantsRemoved += stump(k);
 
 		std::vector<std::uint8_t> touched(source.triangles.size(), 0);
 		bool survivors = false;

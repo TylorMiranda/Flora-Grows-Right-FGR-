@@ -12,6 +12,8 @@ static float Area(const Mesh& m){float a=0;for(auto&t:m.triangles)a+=Length(Cros
 static float Height(const Mesh& m,const AlphaMap& a,float x0,float x1){ // tallest visible point
 	float h=0; for(auto&t:m.triangles){auto&p=m.vertices[t[0]];auto&q=m.vertices[t[1]];auto&r=m.vertices[t[2]]; for(int i=0;i<=60;++i)for(int j=0;i+j<=60;++j){float f=i/60.f,g=j/60.f,e=1-f-g;
 		auto w=p.pos*e+q.pos*f+r.pos*g; float u=p.u*e+q.u*f+r.u*g,v=p.v*e+q.v*f+r.v*g; if(w.x>=x0&&w.x<=x1&&a.texels[std::min(255,int(v*256))*256+std::min(255,int(u*256))]>=128)h=std::max(h,w.z);}} return h;}
+template<class F> static int Visible(const Mesh& m,const AlphaMap& a,F&& bad){ // visible spots for which bad(position) holds
+	int n=0; for(size_t k=0;k<m.triangles.size();++k){auto&t=m.triangles[k];auto&p=m.vertices[t[0]];auto&q=m.vertices[t[1]];auto&r=m.vertices[t[2]]; for(int i=0;i<12;++i)for(int j=0;i+j<12;++j){float f=(i+.33f)/12,g=(j+.33f)/12,e=1-f-g; if(m.alphaTested[k]&&!a.Opaque(p.u*e+q.u*f+r.u*g,p.v*e+q.v*f+r.v*g))continue; n+=bad(p.pos*e+q.pos*f+r.pos*g);}} return n;}
 static float WoodArea(const Mesh& m){float a=0;for(size_t k=0;k<m.triangles.size();++k)if(!m.alphaTested[k]){auto&t=m.triangles[k];a+=Length(Cross(m.vertices[t[1]].pos-m.vertices[t[0]].pos,m.vertices[t[2]].pos-m.vertices[t[0]].pos))/2;}return a;}
 int main(){
 	auto blades=BladeTexture(); auto leaf=LeafTexture();
@@ -63,6 +65,19 @@ int main(){
 		auto inside=Make(Box({6,-5,-5},{40,5,60})); auto r=cb.Trim({},inside); CHECK(r.state==Result::State::Removed);
 		CHECK(tb.Trim({},Make(Box({-60,-60,-10},{60,60,80}))).state==Result::State::Removed);
 		auto ledge=Make(Box({-2,-30,22},{60,30,32})); r=tb.Trim({},ledge); std::printf("ledge: %d bent, %d cut\n",r.bent,r.sectionsRemoved); CHECK(r.bent>0); CHECK(Clean(r.mesh,blades,ledge)); }
+	{ // pushed under an object: come out the side, or be removed
+		PlantModel tb(Tuft(),blades,hb); auto wide=Make(Box({-300,-300,16},{300,300,30})); auto r=tb.Trim({},wide);
+		std::printf("wide slab: state %d, %d bent, %d cut\n",int(r.state),r.bent,r.sectionsRemoved); CHECK(r.bent==0); CHECK(Visible(r.mesh,blades,[](Vec3 p){return p.z>16;})==0);
+		CHECK(tb.Trim({},Make(Box({-300,-300,8},{300,300,30}))).state==Result::State::Removed);
+		auto narrow=Make(Box({-60,-9,20},{60,9,30})); r=tb.Trim({},narrow); std::printf("narrow slab: %d bent, %d cut, %d visible spots inside it\n",r.bent,r.sectionsRemoved,Visible(r.mesh,blades,[&](Vec3 p){return narrow.Contains(p);})); CHECK(r.bent>0); CHECK(Clean(r.mesh,blades,narrow)); }
+	{ // landscape: a slope rising across a tile border
+		auto land=[](Obstacles& o,auto height){ for(int cx=-1;cx<=1;++cx)for(int cy=-1;cy<=1;++cy){ std::vector<float> h; for(int j=0;j<33;++j)for(int i=0;i<33;++i)h.push_back(height(cx*4096+i*128.f,cy*4096+j*128.f)); o.AddLand(cx,cy,h);} o.Build(); };
+		Obstacles flat; land(flat,[](float,float){return 0.f;}); PlantModel tb(Tuft(),blades,hb), sb(Shrub(),leaf,wb);
+		CHECK(tb.Trim({},flat).state==Result::State::Untouched); CHECK(sb.Trim({},flat).state==Result::State::Untouched);
+		float hh; Vec3 nn; Obstacles hill; land(hill,[](float x,float){return std::max(0.f,x)*1.6f;}); CHECK(hill.Ground(-0.01f,5,hh,nn)&&std::fabs(hh)<0.1f); CHECK(hill.Ground(64,5,hh,nn)&&std::fabs(hh-102.4f)<0.1f);
+		Transform t; t.move={-8,40,0}; auto r=sb.Trim(t,hill); int before=Visible(Shrub(),leaf,[&](Vec3 p){auto w=t.Apply(p);return p.z>6&&hill.Ground(w.x,w.y,hh,nn)&&w.z<hh-0.6f;}); int in=Visible(r.mesh,leaf,[&](Vec3 p){auto w=t.Apply(p);return p.z>6&&hill.Ground(w.x,w.y,hh,nn)&&w.z<hh-0.6f;});
+		std::printf("slope over a tile border: %d bent, %d cut, %d leaves, visible spots in the ground %d -> %d\n",r.bent,r.sectionsRemoved,r.leavesRemoved,before,in); CHECK(before>50); CHECK(r.state==Result::State::Changed); CHECK(r.bent>0); CHECK(in==0);
+		t.move={0,0,-300}; CHECK(sb.Trim(t,flat).state==Result::State::Removed); }
 	{ // bend first, cut only what cannot bend
 		PlantModel tb(Tuft(),blades,hb), sb(Shrub(),leaf,wb); int bent=0,cut=0,gone=0,dirt=0,shrubs=0,grass=0; g.seed(1);
 		for(int i=0;i<600;++i){ float a=U(g)*3.14f; Transform t; t.rot={Vec3{std::cos(a),-std::sin(a),0},Vec3{std::sin(a),std::cos(a),0},Vec3{0,0,1}}; t.move={U(g)*60,U(g)*60,0}; t.scale=1+U(g)*0.3f;

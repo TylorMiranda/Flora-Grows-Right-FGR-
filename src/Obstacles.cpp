@@ -1,5 +1,7 @@
 #include "FoliageTrim.h"
 #include <algorithm>
+#include <stdexcept>
+#include <tuple>
 #include <utility>
 
 namespace ft
@@ -184,6 +186,34 @@ namespace ft
 		if (best >= reach)
 			return false;
 		normal = best > 1e-5f ? (p - at) * (1 / best) : Vec3{ 0, 0, 1 };
+		return true;
+	}
+
+	void Obstacles::AddLand(int cellX, int cellY, std::vector<float> heights)
+	{
+		if (heights.size() != std::size_t(TilePoints) * TilePoints)
+			throw std::invalid_argument("a landscape tile needs 33 x 33 heights");
+		land[{ cellX, cellY }] = std::move(heights);
+	}
+
+	bool Obstacles::Ground(float x, float y, float& height, Vec3& normal) const
+	{
+		const int cx = int(std::floor(x / TileSize)), cy = int(std::floor(y / TileSize));
+		const auto it = land.find({ cx, cy });
+		if (it == land.end())
+			return false;
+		constexpr float Step = TileSize / (TilePoints - 1);
+		const float gx = (x - cx * TileSize) / Step, gy = (y - cy * TileSize) / Step;
+		const int i = std::clamp(int(gx), 0, TilePoints - 2), j = std::clamp(int(gy), 0, TilePoints - 2);
+		const float u = gx - i, v = gy - j;
+		const auto at = [&](int a, int b) { return it->second[std::size_t(j + b) * TilePoints + i + a]; };
+		const float a = at(0, 0), b = at(1, 0), c = at(0, 1), d = at(1, 1);
+		// A square can be split along either diagonal. Use the higher ground so both are respected.
+		const auto [h1, x1, y1] = u + v < 1 ? std::tuple(a + (b - a) * u + (c - a) * v, b - a, c - a) : std::tuple(d + (c - d) * (1 - u) + (b - d) * (1 - v), d - c, d - b);
+		const auto [h2, x2, y2] = u > v ? std::tuple(a + (b - a) * u + (d - b) * v, b - a, d - b) : std::tuple(a + (d - c) * u + (c - a) * v, d - c, c - a);
+		height = std::max(h1, h2);
+		normal = h1 >= h2 ? Vec3{ -x1 / Step, -y1 / Step, 1 } : Vec3{ -x2 / Step, -y2 / Step, 1 };
+		normal = normal * (1 / Length(normal));
 		return true;
 	}
 

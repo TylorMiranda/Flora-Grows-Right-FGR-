@@ -8,6 +8,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <map>
 #include <utility>
 #include <vector>
 
@@ -74,13 +75,21 @@ namespace ft
 		Vec3 Undo(Vec3 p) const { return TurnBack(p - move) * (1 / scale); }
 	};
 
-	// Objects a plant may clip. Never add terrain: plants are supposed to enter it.
+	// Everything a plant may clip: objects, plus the landscape as separate height tiles,
+	// because plants are rooted in the ground and only their upper parts must stay out of it.
 	class Obstacles
 	{
 	public:
 		// closed: watertight, so tissue fully inside it also counts as clipping
 		void Add(const std::vector<Vec3>& vertices, const std::vector<std::array<std::uint32_t, 3>>& triangles, bool closed);
 		void Build();
+		// One landscape tile (an exterior cell): 33 x 33 heights, rows going north, 128 units apart.
+		// Add the neighbouring tiles too, so plants near a border see the ground across it.
+		static constexpr int TilePoints = 33;
+		static constexpr float TileSize = 4096;
+		void AddLand(int cellX, int cellY, std::vector<float> heights);
+		bool HasLand() const { return !land.empty(); }
+		bool Ground(float x, float y, float& height, Vec3& normal) const;
 		bool Overlaps(Vec3 low, Vec3 high) const;
 		bool HitsSegment(Vec3 a, Vec3 b) const;
 		bool Pierces(Vec3 a, Vec3 b, Vec3 c) const;  // an object's edge passes through this triangle
@@ -99,13 +108,14 @@ namespace ft
 		std::vector<Tri> tris;
 		std::vector<Node> nodes;
 		std::vector<Object> objects;
+		std::map<std::pair<int, int>, std::vector<float>> land;
 	};
 
 	struct Result
 	{
 		enum class State { Untouched, Changed, Removed } state{ State::Untouched };
 		Mesh mesh;  // model space; only filled when Changed
-		int plantsRemoved{};    // whole plants whose base is inside an object
+		int plantsRemoved{};    // whole plants: base inside an object, underground, or nothing left but a stump
 		int bent{};             // shoots or branches bent clear
 		int forced{};           // of those, ones that needed the plain arc because growth found no way
 		int sectionsRemoved{};  // stems, blades or branches
@@ -143,6 +153,10 @@ namespace ft
 		bool Grow(std::uint32_t top, const std::vector<std::uint8_t>& member, const Transform& transform, const Obstacles& obstacles, Bend& bend) const;
 		// Points that still touch something once bent, with everything growing from them. False if the ground is in the way.
 		bool Stuck(const std::vector<std::uint8_t>& member, const Transform& transform, const Obstacles& obstacles, const Bend& bend, std::vector<std::uint8_t>& stuck) const;
+		std::vector<Vec3> Centres() const;
+		// Parts still rooted in the ground, going up from the base until the plant is out of it
+		std::vector<std::uint8_t> Rooted(const Transform& transform, const Obstacles& obstacles) const;
+		bool Covered(Vec3 p, const Transform& transform, const Obstacles& obstacles) const;  // has an object over it
 		bool FindBend(std::uint32_t top, const std::vector<std::uint8_t>& member, const Transform& transform, const Obstacles& obstacles, Bend& bend) const;
 		struct Piece { std::array<std::uint32_t, 3> v; std::uint32_t source, cell; };
 		struct Grid { std::uint32_t first; int n; std::uint32_t At(int i, int j) const { return first + std::uint32_t(i * (2 * n + 3 - i) / 2 + j); } };

@@ -14,9 +14,15 @@ bent plants as game meshes. **It cannot process a load order yet, so there is no
 2. Any part of the plant's base inside an object: the whole plant is removed. Plants don't
    grow inside things. When one mesh holds several plants, each is judged separately.
 3. Anything else that clips grows around the object, the way a real plant would (see below).
-4. A leaf or twig with no room is dropped. The stem it was on stays bent.
-5. Only if nothing above works is it cut: grass to the ground or the base it shares, branches
-   to the joint, a main stem just under the contact.
+4. A shoot pushed under an object has to grow out the side into the open. If it can't, it is
+   removed. Shoots that naturally sit under a ledge without touching it are left alone.
+5. A leaf or twig with no room is dropped. The stem it was on stays bent.
+6. Only if nothing above works is it cut: grass to the ground or the base it shares, branches
+   to the joint, a main stem just under the contact. If only a stump would be left, the whole
+   plant is removed.
+
+The landscape counts as solid too, across tile borders. Only the part of a plant that is
+naturally rooted in the ground may be in it. A plant that is entirely underground is removed.
 
 ## How it grows around things
 
@@ -29,7 +35,7 @@ base as an elastic stem:
 - A shoot that hits a surface head-on heads for the nearest open sky.
 - Past the object, it turns back toward its natural direction.
 
-Trees and terrain are never treated as something to fix or avoid.
+Trees are left alone.
 
 ## Planned order
 
@@ -44,7 +50,7 @@ C++20. Texture decoding uses the bundled [bcdec](https://github.com/iOrange/bcde
 
 ## Still to build
 
-- Read plugins and BSA archives from the active load order
+- Read plugins and BSA archives from the active load order, including the landscape height tiles
 - Place the bent shrubs through an output plugin and meshes
 - Read and rewrite the grass cache, and get the bent grass drawn by the game's grass shader
 - Handle Base Object Swapper and Seasons of Skyrim, which change flora while the game runs
