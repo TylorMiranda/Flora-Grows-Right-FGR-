@@ -29,6 +29,10 @@ original mesh are left as the artist made them.
 Each plant is stood on the ground under its own base, so nothing is buried or floating on a
 slope.
 
+Objects are solid even when their mesh is a shell with no floor or back, as game houses and
+cliffs often are. Low ground cover roots all along its length, so one contact doesn't remove
+the whole mat.
+
 The landscape counts as solid too, across tile borders. Only the part of a plant that is
 naturally rooted in the ground may be in it. A plant that is entirely underground is removed.
 
@@ -45,10 +49,45 @@ base as an elastic stem:
 
 Trees are left alone.
 
+## Wind and characters
+
+Plants keep their own wind and collision weights, so they sway and get pushed aside as before.
+What changes is where they can go: movement into a face becomes movement along it.
+
+- The tool stores, in every vertex, the nearest object face, the ground under it, and how far
+  the vertex can travel before it meets anything else. It uses a slot the grass shader ignores.
+- `shaders/FloraGrowsRight.hlsli` applies that after wind and collision. `PatchGrassShader`
+  adds it to the installed `RunGrass.hlsl` of Community Shaders or Open Shaders, and stops if
+  the shader looks unfamiliar.
+- Grass the tool did not touch is only kept above the ground it stands on.
+
+ENB's grass shader is closed, so there the plants move freely and can sway into things.
+
 ## Planned order
 
 Grass cache, then FGR, then 3D TreeLODGen, TexGen and DynDOLOD, so distant flora is
 built from the corrected plants.
+
+## Tested on real assets
+
+100 scenes: 32 plant meshes (Freak's Floral Fields, DrJacopo's libraries), 36 rocks, cliffs,
+houses and props, and landscape from Dawnguard and Hearthfire. 1,022 plants, packed far tighter
+than the game places them. A separate checker compared before and after:
+
+| At rest | Before | After |
+|---|---|---|
+| Plant touching object | 33,415 | 0 |
+| Plant touching plant | 27,747 | 0 |
+| Sample points inside an object | 140,592 | 4 |
+| Sample points in the ground | 36,576 | 7 |
+
+| Pushed by wind or a character | Moving freely | Sliding |
+|---|---|---|
+| Plant touching object | 6,160 | 392 |
+| Sample points in the ground | 32,639 | 56 |
+
+Half the leaf area was lost in these scenes. 175 plants were removed whole: 112 had their base
+in an object, 63 had no room to bend. Movement was simulated, not seen in game.
 
 ## Build and test
 

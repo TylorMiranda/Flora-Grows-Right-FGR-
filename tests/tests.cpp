@@ -1,3 +1,4 @@
+#include "GameFiles.h"
 #include "scenes.h"
 #include <chrono>
 #include <cstdio>
@@ -94,5 +95,24 @@ int main(){
 		Obstacles o; for(int i=0;i<200;++i){Vec3 p{U(g)*2000,U(g)*2000,-9};auto b=Box(p,p+Vec3{60,40,50});o.Add(b.v,b.t,true);} o.Build();
 		auto t0=std::chrono::steady_clock::now(); int c=0; for(int n=0;n<20000;++n){Transform t;t.move={U(g)*2048,U(g)*2048,0};c+=tb.Trim(t,o).state!=Result::State::Untouched;}
 		std::printf("bend mode, one cell: %d clipping, %.0f ms on one thread\n",c,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count()); }
+	{ // sliding: survives packing, never lets a move into the surface, leaves other moves and all weights alone
+		g.seed(7); int into=0,freed=0; for(int i=0;i<20000;++i){ Guard q; auto dir=[&]{Vec3 v{U(g),U(g),U(g)};return v*(1/Length(v));}; q.face=dir(); Vec3 n{U(g)*0.5f,U(g)*0.5f,1}; q.ground=n*(1/Length(n)); q.faceRoom=(U(g)+1)*30; q.groundRoom=(U(g)+1)*30;
+			const float p=q.Pack(); CHECK(std::isfinite(p)&&std::fabs(p)>=2); const auto r=Guard::Unpack(p,q.PackLeash()); CHECK(Dot(r.face,q.face)>0.997f); CHECK(Dot(r.ground,q.ground)>0.99f); CHECK(r.faceRoom<=q.faceRoom+0.01f); CHECK(r.groundRoom<=q.groundRoom+0.01f);
+			const Vec3 m{U(g)*30,U(g)*30,U(g)*30}, d=r.Slide(m,{}); into+=Dot(d,q.face)<-q.faceRoom-3; if(Dot(m,r.face)>=-r.faceRoom&&Dot(m,r.ground)>=-r.groundRoom)freed+=Length(d-m)>1e-3f; }
+		std::printf("sliding: %d of 20000 moves ended inside the face, %d free moves were changed\n",into,freed); CHECK(into<200); CHECK(freed==0);
+		const auto none=Guard::Unpack(0.5f,255); const Vec3 m{9,-7,-3}; CHECK(Length(none.Slide(m,{})-m)==0); // ordinary mesh data is not mistaken for a guard
+		int hit=0,held=0,walls=0; float weight=0,least=0; for(auto& v:Tuft().vertices)weight=std::max(weight,v.color[3]); PlantModel tb(Tuft(),blades,hb);
+		for(float x=12;x<=34;x+=2){ Obstacles o; auto b=Box({x,-60,-10},{x+60,60,90}); o.Add(b.v,b.t,true); o.Build(); Field f(o); auto r=f.Place(tb,{}); if(r.state==Result::State::Removed)continue; ++walls; CHECK(r.state==Result::State::Changed); CHECK(r.guarded);
+			least=0; for(auto& v:r.mesh.vertices)least=std::max(least,v.color[3]); CHECK(least>weight-0.01f);
+			for(auto& v:r.mesh.vertices){ const Vec3 push{v.pos.z*1.2f,0,-v.pos.z*0.3f}; hit+=o.Contains(v.pos+push); held+=o.Contains(v.pos+Guard::Unpack(v.guard,v.leash).Slide(push,{})); } }
+		std::printf("pushed into %d walls: %d points inside without sliding, %d with\n",walls,hit,held); CHECK(walls>3); CHECK(hit>20); CHECK(held==0);
+		Obstacles o; auto b=Box({14,-60,-10},{40,60,90}); o.Add(b.v,b.t,true); o.Build();
+		Transform away; away.move={-500,0,0}; Field f2(o); CHECK(f2.Place(tb,away).state==Result::State::Untouched); }
+	{ // a hollow house (no floor, open door side) still counts as inside; a bare roof does not
+		auto b=Box({-100,-100,0},{100,100,120}); std::vector<std::array<std::uint32_t,3>> open; for(auto t:b.t){Vec3 n=Cross(b.v[t[1]]-b.v[t[0]],b.v[t[2]]-b.v[t[0]]); if(n.z<0)continue; open.push_back(t);} Solid house{b.v,open}; auto o=Make(house); CHECK(o.Contains({0,0,40})); CHECK(!o.Contains({0,0,140})); CHECK(!o.Contains({160,0,40}));
+		std::vector<std::array<std::uint32_t,3>> top; for(auto t:b.t){Vec3 n=Cross(b.v[t[1]]-b.v[t[0]],b.v[t[2]]-b.v[t[0]]); if(n.z>0)top.push_back(t);} CHECK(!Make(Solid{b.v,top}).Contains({0,0,10})); }
+	{ // grass shaders: patched once, refused when unfamiliar
+		const std::string shader="cbuffer cb7 : register(b7)\r\n\tfloat4 projSpacePosition = mul(WorldViewProj, msPosition);\r\n\tvsout.PreviousWorldPosition = mul(PreviousWorld, previousMsPosition);\r\n\tfloat4 projSpacePosition = mul(WorldViewProj, msPosition);\r\n\tvsout.PreviousWorldPosition = mul(PreviousWorld, previousMsPosition);\r\n";
+		const auto once=PatchGrassShader(shader); CHECK(once.find("#include \"FloraGrowsRight.hlsli\"\r\n")!=std::string::npos); CHECK(PatchGrassShader(once)==once); bool threw=false; try{PatchGrassShader("something else");}catch(const std::exception&){threw=true;} CHECK(threw); }
 	std::puts(failed?"FAILED":"ALL PASSED"); return failed!=0;
 }

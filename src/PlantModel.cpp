@@ -818,7 +818,21 @@ namespace ft
 		int removed = 0;
 		Mesh out;
 		out.vertices = mesh.vertices;
+		// Roots may be buried, anything further out may not
+		auto buried = [&](Vec3 p) {
+			float height;
+			Vec3 n;
+			const Vec3 w = transform.Apply(p);
+			if (!obstacles.Ground(w.x, w.y, height, n) || w.z > height - 1)
+				return false;
+			for (std::uint32_t i = 0; i < points.size(); ++i)
+				if (previous[i] == None && Length(points[i] - p) * transform.scale < 12)
+					return false;
+			return true;
+		};
 		auto touches = [&](Vec3 a, Vec3 b, Vec3 c) {
+			if (buried(a) || buried(b) || buried(c))
+				return true;
 			a = transform.Apply(a), b = transform.Apply(b), c = transform.Apply(c);
 			return obstacles.HitsSegment(a, b) || obstacles.HitsSegment(b, c) || obstacles.HitsSegment(c, a) || obstacles.Pierces(a, b, c) || obstacles.Contains(a) || obstacles.Contains(b) || obstacles.Contains(c);
 		};
