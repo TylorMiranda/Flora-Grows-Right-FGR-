@@ -96,7 +96,8 @@ namespace ft
 		// Its root is measured from this plant's root. share runs from 0 to a half; at a half
 		// both plants move by the same amount, the average of what each would do alone.
 		bool shares{};
-		float rootX{}, rootY{};  // world units, up to 60
+		static constexpr float FarRoot = 96;
+		float rootX{}, rootY{};  // world units, up to FarRoot
 		float weight{};          // the neighbour's own wind weight at that point
 		float share{};
 		static constexpr float Together = 32;  // distance at which plants start to feel each other

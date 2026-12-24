@@ -6,6 +6,7 @@
 namespace FloraGrowsRight
 {
 	static const float Reach = 62.0;
+	static const float FarRoot = 96.0;
 
 	float Room(uint code)
 	{
@@ -46,7 +47,7 @@ namespace FloraGrowsRight
 	VS_INPUT Neighbour(VS_INPUT input)
 	{
 		const uint raw = asuint(input.Position.w);
-		const float2 root = float2(float(Exponent(input)) - 192.0, float(raw & 63)) * 2.0 - 60.0;
+		const float2 root = float2(float(Exponent(input)) - 192.0, float(raw & 63)) * (FarRoot / 30.0) - FarRoot;
 		const float3 ground = Slope(input, raw >> 6, raw >> 10);
 		VS_INPUT other = input;
 		other.InstanceData1.xyz += float3(root, -dot(ground.xy, root) / max(0.2, ground.z));

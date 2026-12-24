@@ -18,8 +18,8 @@ namespace ft
 	{
 		auto grid = [](float x, float range, int top) { return std::uint32_t(std::clamp(std::lround((x / range + 1) * 0.5f * top), 0l, long(top))); };
 		if (shares) {
-			const std::uint32_t bits = grid(rootY, 60, 60) | grid(ground.x, 0.8f, 14) << 6 | grid(ground.y, 0.8f, 14) << 10 | Room(groundRoom) << 14 | std::uint32_t(std::lround(std::clamp(share, 0.f, 0.5f) * 62)) << 19;
-			return std::bit_cast<float>((bits >> 23) << 31 | (grid(rootX, 60, 60) + 192) << 23 | (bits & 0x7FFFFF));
+			const std::uint32_t bits = grid(rootY, FarRoot, 60) | grid(ground.x, 0.8f, 14) << 6 | grid(ground.y, 0.8f, 14) << 10 | Room(groundRoom) << 14 | std::uint32_t(std::lround(std::clamp(share, 0.f, 0.5f) * 62)) << 19;
+			return std::bit_cast<float>((bits >> 23) << 31 | (grid(rootX, FarRoot, 60) + 192) << 23 | (bits & 0x7FFFFF));
 		}
 		const float sum = std::max(1e-6f, std::fabs(face.x) + std::fabs(face.y) + std::fabs(face.z));
 		float x = face.x / sum, y = face.y / sum;
@@ -51,8 +51,8 @@ namespace ft
 		};
 		if (const auto exponent = raw >> 23 & 0xFF; exponent >= 192) {
 			g.shares = true;
-			g.rootX = float(exponent - 192) * 2 - 60;
-			g.rootY = float(raw & 63) * 2 - 60;
+			g.rootX = float(exponent - 192) * FarRoot / 30 - FarRoot;
+			g.rootY = float(raw & 63) * FarRoot / 30 - FarRoot;
 			slope(raw >> 6, raw >> 10);
 			g.groundRoom = Room(raw >> 14 & 31);
 			g.share = float((raw >> 19 & 15) | (raw >> 31) << 4) / 62;
@@ -137,7 +137,7 @@ namespace ft
 							for (auto i : it->second) {
 								const auto& t = neighbours[i];
 								const float d = std::min({ Length(t.at[0] - w), Length(t.at[1] - w), Length(t.at[2] - w), Length((t.at[0] + t.at[1] + t.at[2]) * (1 / 3.f) - w) });
-								if (d < best && std::fabs(t.root.x - transform.move.x) <= 60 && std::fabs(t.root.y - transform.move.y) <= 60) {
+								if (d < best && std::fabs(t.root.x - transform.move.x) <= Guard::FarRoot && std::fabs(t.root.y - transform.move.y) <= Guard::FarRoot) {
 									best = d;
 									near = &t;
 								}
