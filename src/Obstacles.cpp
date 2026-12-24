@@ -61,6 +61,14 @@ namespace ft
 		nodes.clear();
 		if (!tris.empty())
 			Split(0, static_cast<std::uint32_t>(tris.size()));
+		for (auto& o : objects)
+			o.faces.clear();
+		for (std::uint32_t k = 0; k < tris.size(); ++k)
+			if (tris[k].object < objects.size())
+				objects[tris[k].object].faces.push_back(k);
+		for (auto& o : objects)
+			if (o.closed && !o.faces.empty())
+				Cluster(o);
 	}
 
 	std::uint32_t Obstacles::Split(std::uint32_t first, std::uint32_t count)
@@ -226,6 +234,28 @@ namespace ft
 		return true;
 	}
 
+	float Obstacles::NearestBeyond(Vec3 p, float reach, Vec3 q, Vec3 n) const
+	{
+		float best = reach;
+		Walk(p - Vec3{ reach, reach, reach }, p + Vec3{ reach, reach, reach }, [&](const Tri& t) {
+			const std::array<Vec3, 3> c{ t.a, t.b, t.c };
+			std::array<Vec3, 4> kept;
+			int count = 0;
+			for (int i = 0; i < 3; ++i) {
+				const Vec3 a = c[i], b = c[(i + 1) % 3];
+				const float da = Dot(a - q, n), db = Dot(b - q, n);
+				if (da >= 0)
+					kept[count++] = a;
+				if ((da >= 0) != (db >= 0))
+					kept[count++] = a + (b - a) * (da / (da - db));
+			}
+			for (int i = 2; i < count; ++i)
+				best = std::min(best, Length(p - Closest(p, kept[0], kept[i - 1], kept[i])));
+			return false;
+		});
+		return best;
+	}
+
 	void Obstacles::AddLand(int cellX, int cellY, std::vector<float> heights)
 	{
 		if (heights.size() != std::size_t(TilePoints) * TilePoints)
@@ -255,6 +285,76 @@ namespace ft
 		return true;
 	}
 
+	// Share of the view from p that is closed off by the backs of an object's faces. Distant
+	// clusters of faces count as one, which changes the result by about a hundredth.
+	float Obstacles::Enclosed(std::uint32_t id, Vec3 p) const
+	{
+		const auto& o = objects[id];
+		float sum = 0;
+		std::uint32_t stack[64], depth = 0;
+		stack[depth++] = 0;
+		while (depth) {
+			const auto& c = o.clusters[stack[--depth]];
+			const Vec3 d = c.centre - p;
+			const float l = Length(d);
+			if (l > c.radius * 3) {
+				sum += Dot(c.area, d) / (l * l * l);
+			} else if (c.count) {
+				for (auto k = c.first; k < c.first + c.count; ++k) {
+					const auto& t = tris[o.faces[k]];
+					const Vec3 u = t.a - p, v = t.b - p, w = t.c - p;
+					const float lu = Length(u), lv = Length(v), lw = Length(w);
+					sum += 2 * std::atan2(Dot(u, Cross(v, w)), lu * lv * lw + Dot(u, v) * lw + Dot(v, w) * lu + Dot(w, u) * lv);
+				}
+			} else {
+				stack[depth++] = c.first;
+				stack[depth++] = c.first + 1;
+			}
+		}
+		return sum / 12.5663706f;
+	}
+
+	void Obstacles::Cluster(Object& o)
+	{
+		struct Job { std::uint32_t node, first, count; };
+		std::vector<Job> jobs{ { 0, 0, std::uint32_t(o.faces.size()) } };
+		o.clusters.assign(1, {});
+		auto mid = [&](std::uint32_t f) { return (tris[f].a + tris[f].b + tris[f].c) * (1 / 3.f); };
+		while (!jobs.empty()) {
+			const auto [node, first, count] = jobs.back();
+			jobs.pop_back();
+			Vec3 low{ 1e30f, 1e30f, 1e30f }, high{ -1e30f, -1e30f, -1e30f }, area, centre;
+			float total = 1e-9f;
+			for (auto k = first; k < first + count; ++k) {
+				const auto& t = tris[o.faces[k]];
+				low = Min(low, Min(t.a, Min(t.b, t.c)));
+				high = Max(high, Max(t.a, Max(t.b, t.c)));
+				const Vec3 n = Cross(t.b - t.a, t.c - t.a) * 0.5f;
+				area = area + n;
+				centre = centre + mid(o.faces[k]) * Length(n);
+				total += Length(n);
+			}
+			centre = centre * (1 / total);
+			float radius = 0;
+			for (auto k = first; k < first + count; ++k)
+				for (auto q : { tris[o.faces[k]].a, tris[o.faces[k]].b, tris[o.faces[k]].c })
+					radius = std::max(radius, Length(q - centre));
+			o.clusters[node] = { centre, area, radius, first, count };
+			if (count <= 8)
+				continue;
+			const Vec3 size = high - low;
+			const auto axis = size.x > size.y && size.x > size.z ? &Vec3::x : size.y > size.z ? &Vec3::y : &Vec3::z;
+			const auto begin = o.faces.begin() + first;
+			std::nth_element(begin, begin + count / 2, begin + count, [&](auto a, auto b) { return mid(a).*axis < mid(b).*axis; });
+			const auto next = std::uint32_t(o.clusters.size());
+			o.clusters.resize(next + 2);
+			o.clusters[node].first = next;
+			o.clusters[node].count = 0;
+			jobs.push_back({ next, first, count / 2 });
+			jobs.push_back({ next + 1, first + count / 2, count - count / 2 });
+		}
+	}
+
 	bool Obstacles::Contains(Vec3 p) const
 	{
 		if (world)
@@ -263,15 +363,44 @@ namespace ft
 			const auto& o = objects[id];
 			if (!o.closed || !Touch(p, p, o.low, o.high))
 				continue;
-			// Slightly skewed so the ray does not run along edges of axis-aligned objects
-			const float run = (o.high.z - p.z) + 1;
-			const Vec3 end = p + Vec3{ run * 0.0137f, run * 0.0071f, run };
-			int crossings = 0;
-			Walk(Min(p, end), Max(p, end), [&](const Tri& t) {
-				crossings += t.object == id && Hit(p, end, t.a, t.b, t.c);
-				return false;
-			});
-			if (crossings & 1)
+			// Inside means looking at the back of the object nearly all the way round. A roof or
+			// tent seen from below shows its back only upward, so standing under one is outside.
+			const Vec3 size = o.high - o.low;
+			const float run = Length(size) + 1;
+			auto behind = [&](Vec3 way) {
+				const Vec3 end = p + way * run;
+				float best = 2;
+				bool back = false;
+				Walk(Min(p, end), Max(p, end), [&](const Tri& t) {
+					if (t.object == id && Hit(p, end, t.a, t.b, t.c)) {
+						const Vec3 n = Cross(t.b - t.a, t.c - t.a);
+						const float f = Dot(t.a - p, n) / Dot(end - p, n);
+						if (f < best) {
+							best = f;
+							back = Dot(n, end - p) > 0;
+						}
+					}
+					return false;
+				});
+				return back;
+			};
+			const bool roofed = behind({ 0.0137f, 0.0071f, 1 });
+			// Houses and hollow cliffs have doors and open backs, so also measure how much of the
+			// view is closed off by backs: 1 is fully enclosed, 0 is out in the open.
+			if (!roofed) {
+				const Vec3 end = p + Vec3{ 0.0137f, 0.0071f, 1 } * run;
+				bool above = false;
+				Walk(Min(p, end), Max(p, end), [&](const Tri& t) { return above |= t.object == id && Hit(p, end, t.a, t.b, t.c); });
+				if (!above)
+					continue;
+			}
+			int sides = 0;
+			if (roofed)
+				for (Vec3 way : { Vec3{ 0.913f, 0.407f, 0.021f }, Vec3{ -0.407f, 0.913f, 0.017f }, Vec3{ -0.913f, -0.407f, 0.013f }, Vec3{ 0.407f, -0.913f, 0.019f } })
+					sides += behind(way);
+			if (sides >= 2)  // cliffs are often shells with no back
+				return true;
+			if (!o.clusters.empty() && Enclosed(id, p) > 0.55f)
 				return true;
 		}
 		return false;

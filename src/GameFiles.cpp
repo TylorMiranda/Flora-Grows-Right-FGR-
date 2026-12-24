@@ -217,7 +217,13 @@ namespace ft
 					v.at = 12;
 					b1.x = v.Get<float>();
 					v.at = offset(4) + 3;
-					b1.y = v.Get<std::uint8_t>() / 127.5f - 1;
+					const auto byte = v.Get<std::uint8_t>();
+					b1.y = byte / 127.5f - 1;
+					if (std::fabs(b1.x) >= 2) {  // already carries a guard
+						out.guard = b1.x;
+						out.leash = byte;
+						b1.x = b1.y = 0;
+					}
 					v.at = offset(5);
 					const auto t = v.Get<std::array<std::uint8_t, 4>>();
 					out.tangent = place.Turn({ t[0] / 127.5f - 1, t[1] / 127.5f - 1, t[2] / 127.5f - 1 });
@@ -289,7 +295,7 @@ namespace ft
 		return all;
 	}
 
-	void WriteNif(const std::filesystem::path& from, const std::filesystem::path& to, const std::vector<Shape>& shapes, const Mesh& mesh)
+	void WriteNif(const std::filesystem::path& from, const std::filesystem::path& to, const std::vector<Shape>& shapes, const Mesh& mesh, bool guards)
 	{
 		const auto nif = Open(from);
 		std::vector<std::vector<std::uint8_t>> replaced(nif.length.size());
@@ -336,6 +342,10 @@ namespace ft
 						put(12, k.x);
 						put(offset(5), std::array{ unit(t.x), unit(t.y), unit(t.z), unit(k.z) });
 					}
+				}
+				if (guards && v.guard != 0 && (!has(1) || offset(2) >= 16) && has(3) && offset(4) >= 16) {
+					put(12, v.guard);
+					put(offset(4) + 3, v.leash);
 				}
 				if (has(5))
 					for (int c = 0; c < 4; ++c)

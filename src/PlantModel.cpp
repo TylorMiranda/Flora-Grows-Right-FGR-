@@ -379,18 +379,42 @@ namespace ft
 				distance[i] = 0;
 				open.push({ 0.f, i });
 			}
-		while (!open.empty()) {
-			const auto [d, i] = open.top();
-			open.pop();
-			if (d > distance[i])
-				continue;
-			for (auto [o, length] : links[i])
-				if (const float next = d + length; next < distance[o]) {
-					distance[o] = next;
-					previous[o] = i;
-					open.push({ next, o });
-				}
+		auto spread = [&] {
+			while (!open.empty()) {
+				const auto [d, i] = open.top();
+				open.pop();
+				if (d > distance[i])
+					continue;
+				for (auto [o, length] : links[i])
+					if (const float next = d + length; next < distance[o]) {
+						distance[o] = next;
+						previous[o] = i;
+						open.push({ next, o });
+					}
+			}
+		};
+		spread();
+		if (settings.kind == Kind::Woody)
+			return;
+		// Ground cover is often a mat of low cards that never touch the ground in the mesh.
+		// It roots as it creeps, so a separate low piece far from any root gets its own.
+		float top = -Far;
+		for (auto p : points)
+			top = std::max(top, p.z);
+		std::vector<float> entry(floating.size(), Far), low(floating.size(), Far);
+		for (std::uint32_t i = 0; i < points.size(); ++i) {
+			entry[part[i]] = std::min(entry[part[i]], distance[i]);
+			low[part[i]] = std::min(low[part[i]], points[i].z);
 		}
+		for (std::uint32_t i = 0; i < points.size(); ++i) {
+			const auto p = part[i];
+			if (!hangingLeaf[i] && low[p] <= bottom + (top - bottom) * 0.35f && entry[p] > (low[p] - bottom) * 2 + 12 && points[i].z <= low[p] + settings.groundHeight) {
+				distance[i] = 0;
+				previous[i] = None;
+				open.push({ 0.f, i });
+			}
+		}
+		spread();
 	}
 
 	// One mesh can hold several plants. Roots that touch or nearly touch are one plant,
@@ -939,6 +963,10 @@ namespace ft
 			}
 			if (r.state != Result::State::Removed) {
 				Settle(model.Visible(r.mesh, seat));
+				if (AddGuards(r.mesh, seat, world)) {
+					r.guarded = true;
+					r.state = Result::State::Changed;
+				}
 				if (moved) {
 					for (auto& v : r.mesh.vertices)
 						v.pos = v.pos + shift;
@@ -961,6 +989,7 @@ namespace ft
 			total.nubs += r.nubs;
 			total.slivers += r.slivers;
 			total.reseated += r.reseated;
+			total.guarded |= r.guarded;
 			if (r.state == Result::State::Removed)
 				continue;
 			total.state = Result::State::Changed;
@@ -1006,7 +1035,8 @@ namespace ft
 				below[section[i]] = Underground(obstacles, transform.Apply(points[i]));
 		for (std::size_t k = 0; k < sections.size(); ++k)
 			if (const auto parent = sections[k].parent; parent >= 0)
-				rooted[k] = rooted[parent] && below[parent];
+				// Only the base may be buried. A frond that runs into a hillside is not a root.
+				rooted[k] = rooted[parent] && below[parent] && (sections[k].low <= settings.groundHeight || sections[k].start * transform.scale <= 6);
 		return rooted;
 	}
 
@@ -1144,7 +1174,7 @@ namespace ft
 		}
 		bend.moved = bend.joint;
 
-		struct Touch { std::uint32_t by; std::uint32_t in; float push{}; Vec3 normal; Vec3 seen{ Far, Far, Far }; float room{}; };
+		struct Touch { std::uint32_t by; std::uint32_t in; float push{}; Vec3 normal; Vec3 seen{ Far, Far, Far }; float room{}; Vec3 held{ Far, Far, Far }; Vec3 out; float deep{}; };
 		std::vector<Touch> touches;  // the outline of each section
 		for (auto k : mine) {
 			std::vector<std::uint32_t> chosen;
@@ -1213,8 +1243,10 @@ namespace ft
 				findLight(bend.joint[top]);
 			std::fill(shaded.begin(), shaded.end(), 0);
 			std::fill(twist.begin(), twist.end(), Vec3{});
-			for (auto& t : touches)
+			for (auto& t : touches) {
 				t.push = 0;
+				t.held = { Far, Far, Far };
+			}
 			pose();
 			const float stride = settings.detail * 2;
 			const int growth = std::max(1, int(std::ceil(length / stride))), rest = 60;
@@ -1238,7 +1270,13 @@ namespace ft
 						float depth = -margin * 0.5f;
 						Vec3 at, n;
 						const Vec3 w = transform.Apply(p);
-						if (obstacles.Cast(transform.Apply(behind), w, at, n)) {
+						bool fresh = true;
+						if (Length(w - t.held) < margin * transform.scale * 0.08f) {
+							// barely moved since the last look: still against the same surface
+							t.normal = transform.TurnBack(t.out);
+							depth = t.deep + Dot(t.held - w, t.out) / transform.scale;
+							fresh = false;
+						} else if (obstacles.Cast(transform.Apply(behind), w, at, n)) {
 							t.normal = transform.TurnBack(n);
 							depth = Dot(at - w, n) / transform.scale + margin;
 						} else if (const float reach = margin * transform.scale * 2; Length(w - t.seen) + reach < t.room) {
@@ -1255,6 +1293,12 @@ namespace ft
 							t.normal = transform.TurnBack(within ? n * -1.f : n);
 							depth = within ? away + margin : margin - away;
 						}
+						if (fresh && depth > -margin * 0.5f) {
+							t.held = w;
+							t.out = transform.Turn(t.normal);
+							t.deep = depth;
+						} else if (fresh)
+							t.held = { Far, Far, Far };
 						float height;
 						if (land) {
 							if (!rooted[t.in] && obstacles.Ground(w.x, w.y, height, n))
@@ -1684,7 +1728,6 @@ namespace ft
 					if (const float l = Length(*d); l > 1e-6f)
 						*d = *d * (1 / l);
 				}
-				r.color[3] *= settings.bentWind;
 			}
 			return r;
 		};

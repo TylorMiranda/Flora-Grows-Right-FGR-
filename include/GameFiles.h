@@ -23,6 +23,11 @@ namespace ft
 	std::vector<Shape> ReadNif(const std::filesystem::path& file);
 	// Copies a mesh file, replacing the geometry of the shapes that ReadNif returned for it.
 	// Materials, collision and everything else are kept byte for byte.
-	void WriteNif(const std::filesystem::path& from, const std::filesystem::path& to, const std::vector<Shape>& shapes, const Mesh& mesh);
+	// guards: also store what each vertex slides along. Only for grass, which has no use for the
+	// slot; on other plants it is part of the normal mapping.
+	void WriteNif(const std::filesystem::path& from, const std::filesystem::path& to, const std::vector<Shape>& shapes, const Mesh& mesh, bool guards = false);
+	// Adds the sliding step to a Community Shaders or Open Shaders RunGrass.hlsl, given its text.
+	// Throws if the shader is laid out differently from what is expected.
+	std::string PatchGrassShader(const std::string& source);
 	AlphaMap ReadAlpha(const std::filesystem::path& file, std::uint8_t threshold, int maxSize = 2048);
 }

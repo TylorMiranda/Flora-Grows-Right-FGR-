@@ -31,6 +31,8 @@ namespace ft
 		float u{}, v{};
 		std::array<float, 4> color{ 1, 1, 1, 1 };  // alpha carries wind weight in Skyrim grass
 		Vec3 tangent, bitangent;
+		float guard{};  // packed faces this point slides along when it moves, see Guard. 0 is none
+		std::uint8_t leash{ 255 };  // how far it can move before meeting any other face, see Guard
 	};
 
 	struct Mesh
@@ -64,7 +66,6 @@ namespace ft
 		float minBranch{ 6.0f };     // shorter offshoots are not treated as branches
 		bool bend{ true };           // try bending before cutting
 		float maxBend{ 110.0f };     // degrees from base to tip; about 70 suits woody plants
-		float bentWind{ 0.0f };      // wind weight kept by bent shoots, so sway cannot push them back in
 		float crownHeight{ 8.0f };   // herbaceous forks below this are separate shoots
 	};
 
@@ -79,12 +80,33 @@ namespace ft
 		Vec3 Undo(Vec3 p) const { return TurnBack(p - move) * (1 / scale); }
 	};
 
+	class Obstacles;
+
+	// Wind and passing characters move grass in the game's shader, long after this tool has run.
+	// Each vertex carries the object face and the ground nearest to it, packed into one float
+	// and one byte that Skyrim leaves unused for grass. shaders/FloraGrowsRight.hlsli reads it and turns any
+	// movement into the face into movement along it. Wind and collision weights stay untouched.
+	struct Guard
+	{
+		static constexpr float Reach = 62;  // further away than anything sways
+		Vec3 face, ground;                  // model space, pointing away from the surface
+		float faceRoom{ Reach }, groundRoom{ Reach };  // world units it can move before touching
+		float leash{ Reach };                          // world units to the next face, one the two planes miss
+		float Pack() const;
+		std::uint8_t PackLeash() const;
+		static Guard Unpack(float packed, std::uint8_t leash);
+		Vec3 Slide(Vec3 move, const Transform& transform) const;  // same maths as the shader
+	};
+	// Fills in guard for every vertex. True if any object is close enough to matter.
+	bool AddGuards(Mesh& mesh, const Transform& transform, const Obstacles& obstacles);
+
 	// Everything a plant may clip: objects, plus the landscape as separate height tiles,
 	// because plants are rooted in the ground and only their upper parts must stay out of it.
 	class Obstacles
 	{
 	public:
-		// closed: watertight, so tissue fully inside it also counts as clipping
+		// closed: has an inside, so tissue within it counts as clipping. Real game rocks have no
+		// bottom face, which is fine; faces must point outward, as they do in game meshes.
 		void Add(const std::vector<Vec3>& vertices, const std::vector<std::array<std::uint32_t, 3>>& triangles, bool closed);
 		void Build();
 		// Other plants, laid over the world below. They must not be crossed either, but
@@ -107,11 +129,16 @@ namespace ft
 		bool Cast(Vec3 a, Vec3 b, Vec3& at, Vec3& normal) const;
 		// Closest surface within reach. The normal points from the surface to p.
 		bool Nearest(Vec3 p, float reach, Vec3& at, Vec3& normal) const;
+		// Distance to the closest surface in front of a plane through q facing n, or reach
+		float NearestBeyond(Vec3 p, float reach, Vec3 q, Vec3 n) const;
 
 	private:
 		struct Tri { Vec3 a, b, c; std::uint32_t object; };
 		struct Node { Vec3 low, high; std::uint32_t first, count, right; };
-		struct Object { Vec3 low, high; bool closed; };
+		struct Bunch { Vec3 centre, area; float radius; std::uint32_t first, count; };  // count 0: two bunches at first
+		struct Object { Vec3 low, high; bool closed; std::vector<std::uint32_t> faces; std::vector<Bunch> clusters; };
+		float Enclosed(std::uint32_t id, Vec3 p) const;
+		void Cluster(Object& object);
 		std::uint32_t Split(std::uint32_t first, std::uint32_t count);
 		template <class F> void Walk(Vec3 low, Vec3 high, F&& visit) const;
 		std::vector<Tri> tris;
@@ -132,6 +159,7 @@ namespace ft
 		int leavesRemoved{};    // leaves and twigs that had no room
 		int nubs{};
 		int slivers{};          // bits removed by the final scrub
+		bool guarded{};         // an object is near enough for its sway to be held back
 		int reseated{};         // plants moved up or down onto the ground
 	};
 
