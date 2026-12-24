@@ -70,6 +70,8 @@ namespace ft
 		float scale{ 1 };
 		Vec3 Turn(Vec3 v) const { return { Dot(rot[0], v), Dot(rot[1], v), Dot(rot[2], v) }; }
 		Vec3 Apply(Vec3 p) const { return Turn(p * scale) + move; }
+		Vec3 TurnBack(Vec3 v) const { return rot[0] * v.x + rot[1] * v.y + rot[2] * v.z; }
+		Vec3 Undo(Vec3 p) const { return TurnBack(p - move) * (1 / scale); }
 	};
 
 	// Objects a plant may clip. Never add terrain: plants are supposed to enter it.
@@ -83,6 +85,10 @@ namespace ft
 		bool HitsSegment(Vec3 a, Vec3 b) const;
 		bool Pierces(Vec3 a, Vec3 b, Vec3 c) const;  // an object's edge passes through this triangle
 		bool Contains(Vec3 p) const;
+		// First surface met going from a to b. The normal faces a.
+		bool Cast(Vec3 a, Vec3 b, Vec3& at, Vec3& normal) const;
+		// Closest surface within reach. The normal points from the surface to p.
+		bool Nearest(Vec3 p, float reach, Vec3& at, Vec3& normal) const;
 
 	private:
 		struct Tri { Vec3 a, b, c; std::uint32_t object; };
@@ -101,8 +107,9 @@ namespace ft
 		Mesh mesh;  // model space; only filled when Changed
 		int plantsRemoved{};    // whole plants whose base is inside an object
 		int bent{};             // shoots or branches bent clear
+		int forced{};           // of those, ones that needed the plain arc because growth found no way
 		int sectionsRemoved{};  // stems, blades or branches
-		int leavesRemoved{};    // single leaf cards taken off a woody branch
+		int leavesRemoved{};    // leaves and twigs that had no room
 		int nubs{};
 	};
 
@@ -124,7 +131,18 @@ namespace ft
 			Vec3 Turn(Vec3 v, float a) const;
 			Vec3 Apply(Vec3 p) const;
 			float AngleAt(Vec3 p) const;
+			// When grown, each section has its own turn and joint instead of one shared arc
+			bool grown{};
+			std::vector<std::array<Vec3, 3>> turn;  // by section
+			std::vector<Vec3> joint, moved;
+			std::vector<std::uint8_t> shed;         // by section: small parts lost because they had no room
 		};
+		using Matrix = std::array<Vec3, 3>;
+		// Position (and turn) of p when it is carried by the tissue at a given point
+		Vec3 Carry(const Bend& bend, std::uint32_t by, Vec3 p, Matrix* turn = nullptr) const;
+		bool Grow(std::uint32_t top, const std::vector<std::uint8_t>& member, const Transform& transform, const Obstacles& obstacles, Bend& bend) const;
+		// Points that still touch something once bent, with everything growing from them. False if the ground is in the way.
+		bool Stuck(const std::vector<std::uint8_t>& member, const Transform& transform, const Obstacles& obstacles, const Bend& bend, std::vector<std::uint8_t>& stuck) const;
 		bool FindBend(std::uint32_t top, const std::vector<std::uint8_t>& member, const Transform& transform, const Obstacles& obstacles, Bend& bend) const;
 		struct Piece { std::array<std::uint32_t, 3> v; std::uint32_t source, cell; };
 		struct Grid { std::uint32_t first; int n; std::uint32_t At(int i, int j) const { return first + std::uint32_t(i * (2 * n + 3 - i) / 2 + j); } };
@@ -157,6 +175,7 @@ namespace ft
 		std::vector<std::uint8_t> floating;      // per piece of mesh: hangs in the air, touching nothing
 		std::vector<float> buried;               // per piece: how deep a branch base sits in its parent
 		std::vector<std::uint8_t> hangingLeaf;   // card joined to the plant rather than rooted
+		std::vector<std::uint32_t> onward;       // per point: the section it leads into
 		std::vector<Section> sections;
 		Vec3 low, high;
 	};

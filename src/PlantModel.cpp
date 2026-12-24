@@ -418,6 +418,19 @@ namespace ft
 				}
 				sections[section[from]].children.push_back(id);
 			}
+		onward.assign(points.size(), None);
+		std::vector<std::vector<std::uint32_t>> within(sections.size());
+		for (std::uint32_t i = 0; i < points.size(); ++i)
+			within[section[i]].push_back(i);
+		for (std::uint32_t id = 0; id < sections.size(); ++id)
+			for (auto i : within[id]) {
+				float best = Far;
+				for (auto c : sections[id].children)
+					if (const float d = Length(points[sections[c].entry] - points[i]); part[sections[c].entry] == part[i] && d < best) {
+						best = d;
+						onward[i] = c;
+					}
+			}
 		for (auto id = std::int32_t(sections.size()) - 1; id >= 0; --id) {  // children always follow parents
 			auto& s = sections[id];
 			s.reach = std::max(s.reach, s.end);
@@ -530,6 +543,326 @@ namespace ft
 					return true;
 			}
 		return false;
+	}
+
+	using Matrix = std::array<Vec3, 3>;  // rows
+	static constexpr Matrix Same{ Vec3{ 1, 0, 0 }, Vec3{ 0, 1, 0 }, Vec3{ 0, 0, 1 } };
+	static Vec3 Mul(const Matrix& m, Vec3 v) { return { Dot(m[0], v), Dot(m[1], v), Dot(m[2], v) }; }
+	static Matrix Mul(const Matrix& a, const Matrix& b)
+	{
+		Matrix r;
+		for (int i = 0; i < 3; ++i)
+			r[i] = b[0] * a[i].x + b[1] * a[i].y + b[2] * a[i].z;
+		return r;
+	}
+	static Matrix Rotation(Vec3 w)  // axis times angle
+	{
+		const float a = Length(w);
+		if (a < 1e-6f)
+			return Same;
+		const Vec3 k = w * (1 / a);
+		const float c = std::cos(a), s = std::sin(a), t = 1 - c;
+		return { Vec3{ c + k.x * k.x * t, k.x * k.y * t - k.z * s, k.x * k.z * t + k.y * s },
+			Vec3{ k.y * k.x * t + k.z * s, c + k.y * k.y * t, k.y * k.z * t - k.x * s },
+			Vec3{ k.z * k.x * t - k.y * s, k.z * k.y * t + k.x * s, c + k.z * k.z * t } };
+	}
+
+	// The turn that would bring m back to where it started
+	static Vec3 Homeward(const Matrix& m)
+	{
+		const Vec3 v{ m[1].z - m[2].y, m[2].x - m[0].z, m[0].y - m[1].x };
+		const float s = Length(v), c = m[0].x + m[1].y + m[2].z - 1;
+		return s < 1e-5f ? Vec3{} : v * (std::atan2(s, c) / s);
+	}
+
+	Vec3 PlantModel::Carry(const Bend& bend, std::uint32_t by, Vec3 p, Matrix* turn) const
+	{
+		if (!bend.grown) {
+			if (turn)
+				for (int i = 0; i < 3; ++i) {
+					const Vec3 axis{ i == 0 ? 1.f : 0.f, i == 1 ? 1.f : 0.f, i == 2 ? 1.f : 0.f };
+					const Vec3 column = bend.Turn(axis, bend.AngleAt(p));
+					(*turn)[0].*(i == 0 ? &Vec3::x : i == 1 ? &Vec3::y : &Vec3::z) = column.x;
+					(*turn)[1].*(i == 0 ? &Vec3::x : i == 1 ? &Vec3::y : &Vec3::z) = column.y;
+					(*turn)[2].*(i == 0 ? &Vec3::x : i == 1 ? &Vec3::y : &Vec3::z) = column.z;
+				}
+			return bend.Apply(p);
+		}
+		// Blend across joints so stems curve instead of folding
+		const auto own = section[by];
+		const auto& s = sections[own];
+		const float along = s.end - s.start > 0.01f ? std::clamp((distance[by] - s.start) / (s.end - s.start), 0.f, 1.f) : 0.5f;
+		const auto other = along < 0.5f ? (s.parent >= 0 ? std::uint32_t(s.parent) : own) : (onward[by] != None ? onward[by] : own);
+		const float share = std::fabs(along - 0.5f);
+		auto at = [&](std::uint32_t k) { return bend.moved[k] + Mul(bend.turn[k], p - bend.joint[k]); };
+		if (turn)
+			for (int i = 0; i < 3; ++i)
+				(*turn)[i] = bend.turn[own][i] * (1 - share) + bend.turn[other][i] * share;
+		return at(own) * (1 - share) + at(other) * share;
+	}
+
+	bool PlantModel::Stuck(const std::vector<std::uint8_t>& member, const Transform& transform, const Obstacles& obstacles, const Bend& bend, std::vector<std::uint8_t>& stuck) const
+	{
+		stuck.assign(sections.size(), 0);
+		std::vector<Vec3> placed(points.size());
+		for (std::uint32_t i = 0; i < points.size(); ++i) {
+			const bool mine = member[section[i]];
+			const Vec3 p = mine ? Carry(bend, i, points[i]) : points[i];
+			if (mine && p.z < std::min(points[i].z, 0.f) - 0.5f)
+				stuck[section[i]] = 1;
+			placed[i] = transform.Apply(p);
+			if (mine && !stuck[section[i]] && obstacles.Contains(placed[i]))
+				stuck[section[i]] = 1;
+		}
+		auto blame = [&](std::uint32_t outer) {
+			if (!member[section[outer]])
+				return false;
+			stuck[section[outer]] = 1;
+			return true;
+		};
+		for (auto [a, b] : edges)
+			if ((member[section[a]] || member[section[b]]) && obstacles.HitsSegment(placed[a], placed[b]) && !blame(distance[a] > distance[b] ? a : b))
+				return false;
+		for (const auto& p : pieces) {
+			std::array<std::uint32_t, 3> t{ point[p.v[0]], point[p.v[1]], point[p.v[2]] };
+			if ((member[section[t[0]]] || member[section[t[1]]] || member[section[t[2]]]) && obstacles.Pierces(placed[t[0]], placed[t[1]], placed[t[2]]))
+				if (!blame(*std::max_element(t.begin(), t.end(), [&](auto l, auto r) { return distance[l] < distance[r]; })))
+					return false;
+		}
+		// A leaf is lost whole, and anything growing from a lost part goes too
+		std::vector<std::uint8_t> leafLost(floating.size(), 0);
+		for (std::size_t k = 0; k < sections.size(); ++k)
+			if (stuck[k] && sections[k].leaf)
+				leafLost[part[sections[k].entry]] = 1;
+		for (std::size_t k = 0; k < sections.size(); ++k)
+			if (member[k])
+				stuck[k] |= leafLost[part[sections[k].entry]] || (sections[k].parent >= 0 && member[sections[k].parent] && stuck[sections[k].parent]);
+		return true;
+	}
+
+	// Grow the shoot out from its base as an elastic stem. It keeps its natural form until it
+	// touches something, then slides along the surface. Each contact pushes back on the stem,
+	// and every joint turns by the leverage on it divided by its stiffness, as in a real beam.
+	bool PlantModel::Grow(std::uint32_t top, const std::vector<std::uint8_t>& member, const Transform& transform, const Obstacles& obstacles, Bend& bend) const
+	{
+		const bool woody = settings.kind == Kind::Woody;
+		std::vector<std::uint32_t> mine;
+		for (std::uint32_t c = top; c < sections.size(); ++c)
+			if (member[c])
+				mine.push_back(c);
+		std::vector<Vec3> centre(sections.size());
+		std::vector<std::uint32_t> count(sections.size(), 0);
+		std::vector<std::vector<std::uint32_t>> tissue(sections.size());
+		for (std::uint32_t i = 0; i < points.size(); ++i) {
+			const auto k = section[i];
+			centre[k] = centre[k] + points[i];
+			++count[k];
+			if (member[k])
+				tissue[k].push_back(i);
+		}
+		for (std::size_t k = 0; k < sections.size(); ++k)
+			centre[k] = centre[k] * (1.f / count[k]);
+
+		bend.grown = true;
+		bend.turn.assign(sections.size(), Same);
+		bend.joint = centre;
+		std::vector<float> reach(sections.size(), 0), give(sections.size(), 0), recover(sections.size(), 0), limit(sections.size(), 0);
+		for (auto it = mine.rbegin(); it != mine.rend(); ++it) {
+			reach[*it] = std::max(reach[*it], sections[*it].end);
+			if (*it != top)
+				reach[sections[*it].parent] = std::max(reach[sections[*it].parent], reach[*it]);
+		}
+		const float length = std::max(1.f, reach[top] - sections[top].start);
+		for (auto k : mine) {
+			const auto parent = sections[k].parent;
+			if (parent >= 0)
+				bend.joint[k] = part[sections[k].entry] == part[previous[sections[k].entry]] ? (centre[k] + centre[parent]) * 0.5f : points[previous[sections[k].entry]];
+			else {
+				Vec3 foot;
+				int feet = 0;
+				for (auto i : tissue[k])
+					if (distance[i] <= sections[k].start + settings.detail) {
+						foot = foot + points[i];
+						++feet;
+					}
+				bend.joint[k] = foot * (1.f / std::max(1, feet));
+			}
+			const float span = std::max(0.5f, sections[k].end - sections[k].start + settings.detail);
+			// Stems are thickest, and stiffest, where most of the plant is still ahead of them
+			const float thick = 0.3f + 0.7f * std::min(1.f, (reach[k] - sections[k].start) / length);
+			give[k] = span / (woody ? thick * thick * thick * thick : thick * thick);
+			recover[k] = span / (length * 0.3f);
+			limit[k] = span / (woody ? 6 + 20 * thick : 2.5f + 3 * thick);  // tightest curl before it would snap
+		}
+		bend.moved = bend.joint;
+
+		struct Touch { std::uint32_t by; std::uint32_t in; float push{}; Vec3 normal; };
+		std::vector<Touch> touches;  // the outline of each section
+		for (auto k : mine) {
+			std::vector<std::uint32_t> chosen;
+			for (auto axis : { &Vec3::x, &Vec3::y, &Vec3::z }) {
+				const auto [a, b] = std::minmax_element(tissue[k].begin(), tissue[k].end(), [&](auto l, auto r) { return points[l].*axis < points[r].*axis; });
+				chosen.push_back(*a);
+				chosen.push_back(*b);
+			}
+			std::sort(chosen.begin(), chosen.end());
+			chosen.erase(std::unique(chosen.begin(), chosen.end()), chosen.end());
+			for (auto i : chosen)
+				touches.push_back({ i, k });
+		}
+		std::vector<Vec3> twist(sections.size()), load(sections.size()), leverage(sections.size());
+		auto pose = [&] {
+			for (auto k : mine) {
+				const auto parent = sections[k].parent;
+				const bool inner = k != top;
+				bend.moved[k] = inner ? bend.moved[parent] + Mul(bend.turn[parent], bend.joint[k] - bend.joint[parent]) : bend.joint[k];
+				bend.turn[k] = inner ? Mul(Rotation(twist[k]), bend.turn[parent]) : Rotation(twist[k]);
+			}
+		};
+		auto rigid = [&](std::uint32_t k, Vec3 p) { return bend.moved[k] + Mul(bend.turn[k], p - bend.joint[k]); };
+
+		// A shoot that meets a surface head-on has no sideways push. Real ones turn to the light,
+		// so find the closest direction with open sky.
+		Vec3 light;
+		bool lit = false;
+		auto findLight = [&](Vec3 from) {
+			if (lit)
+				return;
+			lit = true;
+			const Vec3 lean = centre[mine.back()] - bend.joint[top];
+			float best = Far;
+			for (int d = 0; d < 16; ++d) {
+				const Vec3 way{ std::cos(d * 0.3926991f), std::sin(d * 0.3926991f), 0 };
+				for (float r = settings.detail; r <= length * 2; r += settings.detail * 2) {
+					const Vec3 low = transform.Apply(from + way * r), high = transform.Apply(from + way * r + Vec3{ 0, 0, length * 2 });
+					Vec3 at, n;
+					if (obstacles.Cast(low, high, at, n) || obstacles.Contains(low))
+						continue;
+					const float cost = r - (lean.x * way.x + lean.y * way.y) * 0.5f;
+					if (cost < best) {
+						best = cost;
+						light = way;
+					}
+					break;
+				}
+			}
+			if (best == Far) {
+				const float l = std::hypot(lean.x, lean.y);
+				light = l > 0.01f ? Vec3{ lean.x / l, lean.y / l, 0 } : Vec3{ 1, 0, 0 };
+			}
+		};
+
+		// First as a springy stem. If that cannot get past, let it curl tighter, the way a
+		// living stem grows into a shape. Stand further off if the fine outline still touches.
+		using Try = std::pair<float, float>;
+		constexpr auto Whole = std::numeric_limits<std::size_t>::max();
+		std::size_t leastLost = Whole;
+		Bend best;
+		for (auto [margin, supple] : { Try{ 0.6f, 1.f }, Try{ 1.4f, 1.f }, Try{ 1.f, 2.f }, Try{ 2.4f, 2.f }, Try{ 1.4f, 3.5f } }) {
+			std::fill(twist.begin(), twist.end(), Vec3{});
+			for (auto& t : touches)
+				t.push = 0;
+			pose();
+			const float stride = settings.detail * 2;
+			const int growth = std::max(1, int(std::ceil(length / stride))), rest = 60;
+			for (int step = 0; step < growth + rest; ++step) {
+				const float grown = sections[top].start + stride * (step + 1);
+				for (int round = 0; round < (step < growth ? 5 : 1); ++round) {
+					int pressing = 0;
+					for (const auto& t : touches)
+						pressing += t.push > 0;
+					const float ease = 0.6f / std::sqrt(float(std::max(1, pressing)));
+					for (auto& t : touches) {
+						if (sections[t.in].start > grown)
+							continue;
+						const Vec3 p = rigid(t.in, points[t.by]);
+						const auto parent = sections[t.in].parent;
+						const Vec3 behind = t.in == top ? bend.joint[top] : rigid(std::uint32_t(parent), centre[parent]);
+						float depth = -margin * 0.5f;
+						Vec3 at, n;
+						const Vec3 w = transform.Apply(p);
+						if (obstacles.Cast(transform.Apply(behind), w, at, n)) {
+							t.normal = transform.TurnBack(n);
+							depth = Dot(at - w, n) / transform.scale + margin;
+						} else if (obstacles.Nearest(w, margin * transform.scale * 2, at, n)) {
+							const float away = Length(w - at) / transform.scale;
+							const bool within = obstacles.Contains(w);
+							t.normal = transform.TurnBack(within ? n * -1.f : n);
+							depth = within ? away + margin : margin - away;
+						}
+						if (const float floor = std::min(points[t.by].z, 0.f); p.z < floor && depth < floor - p.z) {
+							t.normal = { 0, 0, 1 };
+							depth = floor - p.z;
+						}
+						if (depth <= 0 && t.push <= 0)
+							continue;
+						// How far the stem yields at this spot for one unit of push
+						float yield = 0, room = 0;
+						for (auto k = std::int32_t(t.in);; k = sections[k].parent) {
+							const Vec3 arm = p - bend.moved[k], m = Cross(arm, t.normal);
+							yield += give[k] * Dot(m, m);
+							room += give[k] * Dot(arm, arm);
+							if (std::uint32_t(k) == top)
+								break;
+						}
+						if (yield < room * 0.05f && depth > 0) {
+							findLight(p);
+							t.normal = t.normal * 0.8f + (light - t.normal * Dot(light, t.normal)) * 0.6f;
+							yield = std::max(yield, room * 0.15f);
+						}
+						if (yield > 1e-4f)
+							t.push = std::max(0.f, t.push + ease * depth / yield);
+					}
+					std::fill(load.begin(), load.end(), Vec3{});
+					std::fill(leverage.begin(), leverage.end(), Vec3{});
+					for (const auto& t : touches)
+						if (t.push > 0 && sections[t.in].start <= grown) {
+							const Vec3 f = t.normal * t.push, p = rigid(t.in, points[t.by]);
+							load[t.in] = load[t.in] + f;
+							leverage[t.in] = leverage[t.in] + Cross(p, f);
+						}
+					for (auto it = mine.rbegin(); it != mine.rend(); ++it) {
+						const auto k = *it;
+						if (k != top) {
+							const auto parent = sections[k].parent;
+							load[parent] = load[parent] + load[k];
+							leverage[parent] = leverage[parent] + leverage[k];
+						}
+						Vec3 want = (leverage[k] - Cross(bend.moved[k], load[k])) * give[k];
+						// Growing tips turn back to their natural direction once there is room
+						if (k != top)
+							want = want + Homeward(bend.turn[sections[k].parent]) * std::min(0.5f, recover[k]);
+						if (const float l = Length(want), most = limit[k] * supple; l > most)
+							want = want * (most / l);
+						twist[k] = twist[k] + (want - twist[k]) * 0.5f;
+					}
+					pose();
+				}
+			}
+			std::vector<std::uint8_t> stuck;
+			if (!Stuck(member, transform, obstacles, bend, stuck))
+				continue;
+			std::size_t lost = 0, all = 0;
+			bool allowed = true;
+			for (auto k : mine) {
+				all += count[k];
+				if (stuck[k]) {
+					lost += count[k];
+					allowed &= k != top && (woody || sections[k].leaf);  // a blade of grass is never clipped short
+				}
+			}
+			if (!lost)
+				return true;
+			if (allowed && lost < leastLost && lost * 7 < all) {
+				leastLost = lost;
+				best = bend;
+				best.shed = stuck;
+			}
+		}
+		if (leastLost == Whole)
+			return false;
+		bend = std::move(best);
+		return true;
 	}
 
 	Result PlantModel::Trim(const Transform& transform, const Obstacles& obstacles) const
@@ -650,6 +983,7 @@ namespace ft
 		std::vector<std::uint32_t> bendOf(sections.size(), None);
 		std::vector<std::uint8_t> settled(sections.size(), 0);
 		// Bend from the base of the shoot. If that fails, bend from further up, then branch by branch.
+		std::vector<std::uint8_t> shed(sections.size(), 0);
 		auto solve = [&](auto& self, std::uint32_t top) -> bool {
 			std::vector<std::uint8_t> under(sections.size(), 0), clips(sections.size(), 0);
 			under[top] = 1;
@@ -682,12 +1016,19 @@ namespace ft
 				for (auto c = pivot + 1; c < sections.size(); ++c)
 					member[c] = under[c] && member[sections[c].parent];
 				Bend bend;
-				if (!FindBend(pivot, member, transform, obstacles, bend))
-					continue;
+				if (!Grow(pivot, member, transform, obstacles, bend)) {
+					if (step < 3 && pivot != path.back())
+						continue;  // try to grow from further up first
+					bend = {};
+					if (!FindBend(pivot, member, transform, obstacles, bend))
+						continue;
+				}
 				for (std::uint32_t c = top; c < sections.size(); ++c)
 					if (under[c]) {
-						if (member[c])
+						if (member[c]) {
 							bendOf[c] = std::uint32_t(bends.size());
+							shed[c] = !bend.shed.empty() && bend.shed[c];
+						}
 						cutAt[c] = Far;
 						traced[c] = 0;
 						settled[c] = 1;
@@ -697,7 +1038,7 @@ namespace ft
 			}
 			if (clipped[path.back()] || branches.size() < 2)
 				return false;
-			const auto undo = std::tuple(bends, bendOf, cutAt, traced, settled);
+			const auto undo = std::tuple(bends, bendOf, cutAt, traced, settled, shed);
 			bool all = true;
 			for (auto c : branches)
 				if (!self(self, c)) {
@@ -714,7 +1055,7 @@ namespace ft
 					traced[c] = 1;
 				}
 			if (!all && settings.kind == Kind::Herbaceous) {  // a soft stem is taken to the ground as a whole
-				std::tie(bends, bendOf, cutAt, traced, settled) = undo;
+				std::tie(bends, bendOf, cutAt, traced, settled, shed) = undo;
 				return false;
 			}
 			for (std::uint32_t c = top; c < sections.size(); ++c)
@@ -739,7 +1080,15 @@ namespace ft
 					continue;  // its base is inside the object
 				solve(solve, id);
 			}
+		std::vector<std::uint8_t> counted(floating.size(), 0);
+		for (std::uint32_t id = 0; id < sections.size(); ++id)
+			if (shed[id] && !(sections[id].parent >= 0 && shed[sections[id].parent]) && !std::exchange(counted[part[sections[id].entry]], 1))
+				++result.leavesRemoved;
+		for (std::uint32_t i = 0; i < points.size(); ++i)
+			if (shed[section[i]])
+				lost[i] = 1;
 		result.bent = int(bends.size());
+		result.forced = int(std::count_if(bends.begin(), bends.end(), [](const Bend& b) { return !b.grown; }));
 		for (std::uint32_t id = 0; id < sections.size(); ++id) {  // everything past a cut goes with it
 			const auto parent = sections[id].parent;
 			if (parent >= 0 && cutAt[parent] != Far)
@@ -785,15 +1134,37 @@ namespace ft
 			}
 			return remapSource[v];
 		};
+		// Which tissue carries a vertex; transparent ones follow the closest tissue of that shoot
+		std::vector<std::vector<std::uint32_t>> ofBend(bends.size());
+		for (std::uint32_t i = 0; i < points.size(); ++i)
+			if (const auto b = bendOf[section[i]]; b != None && bends[b].grown)
+				ofBend[b].push_back(i);
+		std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> carrier;
+		auto carriedBy = [&](std::uint32_t v, std::uint32_t with) {
+			if (!bends[with].grown || (point[v] != None && bendOf[section[point[v]]] == with))
+				return point[v];
+			auto [it, fresh] = carrier.try_emplace({ v, with }, 0);
+			if (fresh) {
+				float best = Far;
+				for (auto i : ofBend[with])
+					if (const float d = Length(points[i] - verts[v].pos); d < best) {
+						best = d;
+						it->second = i;
+					}
+			}
+			return it->second;
+		};
+		auto movedTo = [&](std::uint32_t v, std::uint32_t with) { return Carry(bends[with], carriedBy(v, with), verts[v].pos); };
 		auto shaped = [&](std::uint32_t v, std::uint32_t with) {
 			auto r = verts[v];
 			if (with != None) {
-				const auto& b = bends[with];
-				const float a = b.AngleAt(r.pos);
-				r.normal = b.Turn(r.normal, a);
-				r.tangent = b.Turn(r.tangent, a);
-				r.bitangent = b.Turn(r.bitangent, a);
-				r.pos = b.Apply(r.pos);
+				Matrix turn;
+				r.pos = Carry(bends[with], carriedBy(v, with), r.pos, &turn);
+				for (auto* d : { &r.normal, &r.tangent, &r.bitangent }) {
+					*d = Mul(turn, *d);
+					if (const float l = Length(*d); l > 1e-6f)
+						*d = *d * (1 / l);
+				}
 				r.color[3] *= settings.bentWind;
 			}
 			return r;
@@ -902,7 +1273,7 @@ namespace ft
 
 		// Rebuild each touched triangle from the largest pieces that share one verdict,
 		// splitting further only where a bend needs it to stay smooth and clear
-		constexpr float Smooth = 0.15f;
+		const float Smooth = std::max(0.15f, settings.detail * 0.12f);
 		std::vector<std::int32_t> cells;
 		for (std::uint32_t s = 0; s < source.triangles.size(); ++s) {
 			if (!touched[s])
@@ -942,11 +1313,12 @@ namespace ft
 					std::array<std::uint32_t, 3> v = inverted ? std::array{ grid.At(i + size, j), grid.At(i + size, j + size), grid.At(i, j + size) } : std::array{ grid.At(i, j), grid.At(i + size, j), grid.At(i, j + size) };
 					bool fine = true;
 					if (common && size > 1) {
+						const int h = size / 2;
+						const std::array<std::uint32_t, 3> middle = inverted ? std::array{ grid.At(i + size, j + h), grid.At(i + h, j + size), grid.At(i + h, j + h) } : std::array{ grid.At(i + h, j), grid.At(i + h, j + h), grid.At(i, j + h) };
 						std::array<Vec3, 3> w;
 						for (int k = 0; k < 3; ++k) {
-							const auto &a = verts[v[k]].pos, &b = verts[v[(k + 1) % 3]].pos;
-							const auto pa = bends[with].Apply(a), pb = bends[with].Apply(b);
-							fine &= Length(bends[with].Apply((a + b) * 0.5f) - (pa + pb) * 0.5f) <= Smooth;
+							const auto pa = movedTo(v[k], with), pb = movedTo(v[(k + 1) % 3], with);
+							fine = fine && Length(movedTo(middle[k], with) - (pa + pb) * 0.5f) <= Smooth;
 							w[k] = transform.Apply(pa);
 						}
 						fine = fine && !hits(w);

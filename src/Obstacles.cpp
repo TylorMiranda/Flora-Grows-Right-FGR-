@@ -1,5 +1,6 @@
 #include "FoliageTrim.h"
 #include <algorithm>
+#include <utility>
 
 namespace ft
 {
@@ -124,6 +125,66 @@ namespace ft
 			return found = Hit(t.a, t.b, a, b, c) || Hit(t.b, t.c, a, b, c) || Hit(t.c, t.a, a, b, c);
 		});
 		return found;
+	}
+
+	bool Obstacles::Cast(Vec3 a, Vec3 b, Vec3& at, Vec3& normal) const
+	{
+		float best = 2;
+		const Vec3 d = b - a;
+		Walk(Min(a, b), Max(a, b), [&](const Tri& t) {
+			if (Hit(a, b, t.a, t.b, t.c)) {
+				const Vec3 n = Cross(t.b - t.a, t.c - t.a);
+				const float f = Dot(t.a - a, n) / Dot(d, n);
+				if (f < best) {
+					best = f;
+					normal = n * ((Dot(n, d) > 0 ? -1 : 1) / Length(n));
+				}
+			}
+			return false;
+		});
+		at = a + d * best;
+		return best <= 1;
+	}
+
+	static Vec3 Closest(Vec3 p, Vec3 a, Vec3 b, Vec3 c)
+	{
+		const Vec3 ab = b - a, ac = c - a, n = Cross(ab, ac);
+		const float nn = Dot(n, n);
+		if (nn > 1e-12f) {
+			const Vec3 ap = p - a;
+			const float v = Dot(Cross(ap, ac), n) / nn, w = Dot(Cross(ab, ap), n) / nn;
+			if (v >= 0 && w >= 0 && v + w <= 1)
+				return a + ab * v + ac * w;
+		}
+		Vec3 best = a;
+		float least = 1e30f;
+		for (auto [q, r] : { std::pair{ a, b }, std::pair{ b, c }, std::pair{ c, a } }) {
+			const Vec3 e = r - q;
+			const Vec3 x = q + e * std::clamp(Dot(p - q, e) / std::max(1e-12f, Dot(e, e)), 0.f, 1.f);
+			if (const float l = Length(p - x); l < least) {
+				least = l;
+				best = x;
+			}
+		}
+		return best;
+	}
+
+	bool Obstacles::Nearest(Vec3 p, float reach, Vec3& at, Vec3& normal) const
+	{
+		float best = reach;
+		const Vec3 r{ reach, reach, reach };
+		Walk(p - r, p + r, [&](const Tri& t) {
+			const Vec3 q = Closest(p, t.a, t.b, t.c);
+			if (const float l = Length(p - q); l < best) {
+				best = l;
+				at = q;
+			}
+			return false;
+		});
+		if (best >= reach)
+			return false;
+		normal = best > 1e-5f ? (p - at) * (1 / best) : Vec3{ 0, 0, 1 };
+		return true;
 	}
 
 	bool Obstacles::Contains(Vec3 p) const

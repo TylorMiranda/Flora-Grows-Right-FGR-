@@ -13,11 +13,21 @@ bent plants as game meshes. **It cannot process a load order yet, so there is no
 1. Plant fully inside an object: removed.
 2. Any part of the plant's base inside an object: the whole plant is removed. Plants don't
    grow inside things. When one mesh holds several plants, each is judged separately.
-3. Anything else that clips: bent clear of the object, keeping its length and leaves.
-4. If bending from the base doesn't clear it, bend from further up, then branch by branch.
-5. No bend up to the limit clears it: cut. Grass is cut to the ground, or to the base it
-   shares with other blades. Branches are cut to the joint, and solid
-   ones get a capped nub. A main stem is cut just under the contact.
+3. Anything else that clips grows around the object, the way a real plant would (see below).
+4. A leaf or twig with no room is dropped. The stem it was on stays bent.
+5. Only if nothing above works is it cut: grass to the ground or the base it shares, branches
+   to the joint, a main stem just under the contact.
+
+## How it grows around things
+
+The main goal is that flora bends the way it does in real life. Each shoot is grown from its
+base as an elastic stem:
+
+- It keeps its natural shape until it touches something, then slides along the surface.
+- Every joint turns by the leverage on it divided by its stiffness, so thin tips bend more
+  than thick bases.
+- A shoot that hits a surface head-on heads for the nearest open sky.
+- Past the object, it turns back toward its natural direction.
 
 Trees and terrain are never treated as something to fix or avoid.
 
